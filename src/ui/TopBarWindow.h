@@ -37,6 +37,7 @@ public:
     void ApplySettings(const ShellSettings& settings, bool rebuildTextures);
     void Invalidate();
     void HideFlyouts();
+    void UpdateFullscreenVisibility();
 
     // Callbacks into ShellApp
     std::function<void()> onToggleStart;
@@ -117,6 +118,7 @@ private:
     std::wstring dateText_;
     bool hardShellMode_ = false;
     bool startOpen_ = false;
+    bool hiddenForFullscreen_ = false;
     int slowPollTick_ = 0;
 
     struct VisibleTrayItem {

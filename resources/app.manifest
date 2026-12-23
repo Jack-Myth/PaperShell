@@ -7,6 +7,14 @@
       type="win32"/>
   <description>PaperShell - Native Paper-Aesthetic Windows Desktop Shell</description>
 
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="true"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

@@ -345,7 +345,41 @@ std::wstring ResolveShortcutWorkingDir(const std::wstring& lnkPath) {
     return GetUserProfileDir();
 }
 
+// Resolves a .lnk target executable path when available (used when forwarding folder args to a custom file manager)
+std::wstring ResolveShortcutTargetPath(const std::wstring& lnkPath) {
+    if (!EndsWithInsensitive(lnkPath, L".lnk")) return {};
+    ComPtr<IShellLinkW> link;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
+        ComPtr<IPersistFile> pf;
+        if (SUCCEEDED(link.As(&pf)) && SUCCEEDED(pf->Load(lnkPath.c_str(), STGM_READ))) {
+            wchar_t target[MAX_PATH * 2]{};
+            if (SUCCEEDED(link->GetPath(target, ARRAYSIZE(target), nullptr, SLGP_RAWPATH)) && target[0] != L'\0') {
+                wchar_t expanded[MAX_PATH * 2]{};
+                DWORD n = ExpandEnvironmentStringsW(target, expanded, ARRAYSIZE(expanded));
+                if (n > 0 && n < ARRAYSIZE(expanded)) return std::wstring(expanded);
+                return std::wstring(target);
+            }
+        }
+    }
+    return {};
+}
+
+std::wstring gFileManagerOverride;
+
 } // namespace
+
+void AppCatalog::SetFileManagerOverride(const std::wstring& path) {
+    gFileManagerOverride = path;
+}
+
+const std::wstring& AppCatalog::GetFileManagerOverride() {
+    return gFileManagerOverride;
+}
+
+bool AppCatalog::HasValidFileManagerOverride() {
+    if (gFileManagerOverride.empty()) return false;
+    return GetFileAttributesW(gFileManagerOverride.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
 
 void AppCatalog::LaunchApp(const AppEntry& app) {
     // 1. Launch real Start Menu .lnk/.url shortcuts directly via ShellExecuteExW so arguments,
@@ -406,13 +440,102 @@ void AppCatalog::LaunchApp(const std::wstring& aumid) {
     ShellExecuteW(nullptr, L"open", L"explorer.exe", target.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
+void AppCatalog::LaunchAppAsAdmin(const AppEntry& app) {
+    if (!app.shortcutPath.empty()) {
+        std::wstring workDir = ResolveShortcutWorkingDir(app.shortcutPath);
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_FLAG_NO_UI;
+        sei.lpVerb = L"runas";
+        sei.lpFile = app.shortcutPath.c_str();
+        sei.lpDirectory = workDir.empty() ? nullptr : workDir.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&sei);
+        return;
+    }
+
+    if (!app.aumid.empty()) {
+        ComPtr<IShellItem> appsFolder;
+        if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&appsFolder)))) {
+            ComPtr<IShellItem> targetItem;
+            if (SUCCEEDED(SHCreateItemFromRelativeName(appsFolder.Get(), app.aumid.c_str(), nullptr, IID_PPV_ARGS(&targetItem)))) {
+                PIDLIST_ABSOLUTE pidl = nullptr;
+                if (SUCCEEDED(SHGetIDListFromObject(targetItem.Get(), &pidl)) && pidl) {
+                    std::wstring userDir = GetUserProfileDir();
+                    SHELLEXECUTEINFOW sei{};
+                    sei.cbSize = sizeof(sei);
+                    sei.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI;
+                    sei.lpVerb = L"runas";
+                    sei.lpIDList = pidl;
+                    sei.lpDirectory = userDir.empty() ? nullptr : userDir.c_str();
+                    sei.nShow = SW_SHOWNORMAL;
+                    BOOL ok = ShellExecuteExW(&sei);
+                    CoTaskMemFree(pidl);
+                    if (ok) return;
+                }
+            }
+        }
+        // Fallback to normal activation if app does not support elevation
+        LaunchApp(app.aumid);
+    }
+}
+
 void AppCatalog::OpenShortcutLocation(const AppEntry& app) {
     if (app.shortcutPath.empty()) return;
-    std::wstring args = L"/select,\"" + app.shortcutPath + L"\"";
+    OpenContainingFolder(app.shortcutPath);
+}
+
+void AppCatalog::OpenContainingFolder(const std::wstring& filePath) {
+    if (filePath.empty()) return;
+    if (HasValidFileManagerOverride()) {
+        std::wstring parent = GetParentDir(filePath);
+        if (!parent.empty()) {
+            LaunchFileExplorer(parent);
+            return;
+        }
+    }
+    std::wstring args = L"/select,\"" + filePath + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
-void AppCatalog::LaunchFileExplorer() {
+void AppCatalog::LaunchFileExplorer(const std::wstring& targetDir) {
+    if (HasValidFileManagerOverride()) {
+        std::wstring launchPath = gFileManagerOverride;
+        std::wstring workDir;
+        if (EndsWithInsensitive(launchPath, L".lnk")) {
+            workDir = ResolveShortcutWorkingDir(launchPath);
+            if (!targetDir.empty()) {
+                std::wstring resolvedExe = ResolveShortcutTargetPath(launchPath);
+                if (!resolvedExe.empty() && GetFileAttributesW(resolvedExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    launchPath = resolvedExe;
+                }
+            }
+        } else {
+            workDir = GetParentDir(launchPath);
+        }
+        if (workDir.empty()) workDir = GetUserProfileDir();
+
+        std::wstring args;
+        if (!targetDir.empty()) {
+            args = L"\"" + targetDir + L"\"";
+        }
+        ShellExecuteW(
+            nullptr,
+            L"open",
+            launchPath.c_str(),
+            args.empty() ? nullptr : args.c_str(),
+            workDir.empty() ? nullptr : workDir.c_str(),
+            SW_SHOWNORMAL
+        );
+        return;
+    }
+
+    if (!targetDir.empty()) {
+        std::wstring args = L"\"" + targetDir + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), targetDir.c_str(), SW_SHOWNORMAL);
+        return;
+    }
+
     std::wstring userDir = GetUserProfileDir();
     ShellExecuteW(nullptr, L"open", L"explorer.exe", L"shell:MyComputerFolder", userDir.empty() ? nullptr : userDir.c_str(), SW_SHOWNORMAL);
 }

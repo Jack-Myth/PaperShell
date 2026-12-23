@@ -39,10 +39,16 @@ public:
     AppEntryPtr FindById(const std::wstring& id) const;
     AppEntryPtr FindByHint(const std::wstring& keyword) const;
 
+    static void SetFileManagerOverride(const std::wstring& path);
+    static const std::wstring& GetFileManagerOverride();
+    static bool HasValidFileManagerOverride();
+
     static void LaunchApp(const AppEntry& app);
     static void LaunchApp(const std::wstring& aumid);
+    static void LaunchAppAsAdmin(const AppEntry& app);
     static void OpenShortcutLocation(const AppEntry& app);
-    static void LaunchFileExplorer();
+    static void OpenContainingFolder(const std::wstring& filePath);
+    static void LaunchFileExplorer(const std::wstring& targetDir = L"");
     static void LaunchExecutable(const std::wstring& path, const std::wstring& args = L"");
 
     bool IsReady() const { return ready_.load(); }

@@ -32,6 +32,7 @@ enum StartPowerCmd : UINT {
 enum PinMenuCmd : UINT {
     PM_LAUNCH = 4101,
     PM_EDIT_NOTE = 4102,
+    PM_LAUNCH_ADMIN = 4103,
     PM_TOGGLE_EDIT = 4104,
     PM_SIZE_SMALL_SQ = 4111,
     PM_SIZE_HALF_WIDE = 4112,
@@ -1658,6 +1659,7 @@ void StartScreenWindow::ShowPinnedContextMenu(int idx, POINT screenPt) {
     if (!menu) return;
 
     AppendMenuW(menu, MF_STRING, PM_LAUNCH, L"启动");
+    AppendMenuW(menu, MF_STRING, PM_LAUNCH_ADMIN, L"以管理员身份运行");
     AppendMenuW(menu, MF_STRING, PM_EDIT_NOTE, L"便签编辑器…（图片 / 字体 / 位置）");
     if (!settings_.hideEditLayoutEntry || editMode_) {
         AppendMenuW(menu, MF_STRING, PM_TOGGLE_EDIT, editMode_ ? L"退出编辑布局模式" : L"进入编辑布局模式（拖动换位）");
@@ -1694,6 +1696,9 @@ void StartScreenWindow::ShowPinnedContextMenu(int idx, POINT screenPt) {
     if (cmd == PM_LAUNCH) {
         Close();
         AppCatalog::LaunchApp(*card.app);
+    } else if (cmd == PM_LAUNCH_ADMIN) {
+        Close();
+        AppCatalog::LaunchAppAsAdmin(*card.app);
     } else if (cmd == PM_EDIT_NOTE) {
         if (onOpenNoteEditor) {
             const PinnedStickyItem* latest = pinsStore_.FindPin(card.app->id);
@@ -1740,6 +1745,7 @@ void StartScreenWindow::ShowStripContextMenu(int idx, POINT screenPt) {
     if (!menu) return;
 
     AppendMenuW(menu, MF_STRING, PM_LAUNCH, L"启动");
+    AppendMenuW(menu, MF_STRING, PM_LAUNCH_ADMIN, L"以管理员身份运行");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     if (item.isPinned) {
@@ -1767,6 +1773,9 @@ void StartScreenWindow::ShowStripContextMenu(int idx, POINT screenPt) {
     if (cmd == PM_LAUNCH) {
         Close();
         AppCatalog::LaunchApp(*item.app);
+    } else if (cmd == PM_LAUNCH_ADMIN) {
+        Close();
+        AppCatalog::LaunchAppAsAdmin(*item.app);
     } else if (cmd == PM_PIN_SMALL_SQ) {
         pinsStore_.PinApp(item.app->id, StickySize::SmallSquare, PaperTheme::DefaultStickyColorFor(item.app->name), fg.maxGridCols);
         RebuildLayout();

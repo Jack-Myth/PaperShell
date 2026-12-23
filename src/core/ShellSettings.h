@@ -32,6 +32,13 @@ enum class DockDisplayMode : int {
     SmartHide     = 2  // Intellihide: visible when no window overlaps Dock, auto-hide when overlapped
 };
 
+enum class HotCornerAction : int {
+    None        = 0, // 关闭
+    StartScreen = 1, // 打开开始屏幕
+    TaskView    = 2, // 打开任务视图
+    ShowDesktop = 3  // 显示桌面
+};
+
 struct ShellSettings {
     // Start Screen backdrop & animation
     int backdropOpacityPct    = 56;  // 0..100 (%)
@@ -56,6 +63,14 @@ struct ShellSettings {
     int dockHideDelayMs       = 380; // 100..1200 ms
     bool dockAvoidFullscreen  = true;
 
+    // Hot corners & Desktop
+    HotCornerAction hotCornerTopLeft  = HotCornerAction::StartScreen;
+    HotCornerAction hotCornerTopRight = HotCornerAction::TaskView;
+    int hotCornerDelayMs              = 120; // 0..500 ms dwell delay to prevent accidental triggers
+    std::wstring fileManagerAppPath;         // Empty = default Windows File Explorer; set to .exe/.lnk to replace file manager globally
+    bool showDesktopThisPC            = true;
+    bool showDesktopRecycleBin        = true;
+
     void ClampAll() {
         backdropOpacityPct = std::clamp(backdropOpacityPct, 0, 100);
         animDurationMs     = std::clamp(animDurationMs, 80, 450);
@@ -67,6 +82,7 @@ struct ShellSettings {
         topBarHeightDip    = std::clamp(topBarHeightDip, 30, 48);
         dockIconSizeDip    = std::clamp(dockIconSizeDip, 28, 96);
         dockHideDelayMs    = std::clamp(dockHideDelayMs, 100, 1200);
+        hotCornerDelayMs   = std::clamp(hotCornerDelayMs, 0, 500);
 
         int sd = static_cast<int>(slideDirection);
         if (sd < 0 || sd > 4) slideDirection = SlideDirection::FromBottom;
@@ -77,6 +93,10 @@ struct ShellSettings {
         int dm = static_cast<int>(dockDisplayMode);
         if (dm < 0 || dm > 2) dockDisplayMode = DockDisplayMode::SmartHide;
         dockAutoHide = (dockDisplayMode != DockDisplayMode::AlwaysVisible);
+        int hcTL = static_cast<int>(hotCornerTopLeft);
+        if (hcTL < 0 || hcTL > 3) hotCornerTopLeft = HotCornerAction::StartScreen;
+        int hcTR = static_cast<int>(hotCornerTopRight);
+        if (hcTR < 0 || hcTR > 3) hotCornerTopRight = HotCornerAction::TaskView;
     }
 
     static ShellSettings Defaults() { return ShellSettings{}; }

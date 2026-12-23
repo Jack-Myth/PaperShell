@@ -1,6 +1,8 @@
 param(
     [ValidateSet("Debug", "Release")]
-    [string]$Config = "Release"
+    [string]$Config = "Release",
+    [switch]$DisableCustomAltTab,
+    [switch]$DisableCustomTaskView
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,7 +20,10 @@ $ninja = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\n
 $root = Split-Path -Parent $PSScriptRoot
 $buildDir = Join-Path $root "build\$Config"
 
-$cmd = "set VSLANG=1033 && `"$vcvars`" && `"$cmake`" -S `"$root`" -B `"$buildDir`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninja`" -DCMAKE_BUILD_TYPE=$Config && `"$cmake`" --build `"$buildDir`" --clean-first"
+$altTabOpt = if ($DisableCustomAltTab) { "OFF" } else { "ON" }
+$taskViewOpt = if ($DisableCustomTaskView) { "OFF" } else { "ON" }
+
+$cmd = "set VSLANG=1033 && `"$vcvars`" && `"$cmake`" -S `"$root`" -B `"$buildDir`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninja`" -DCMAKE_BUILD_TYPE=$Config -DPAPERSHELL_ENABLE_CUSTOM_ALTTAB=$altTabOpt -DPAPERSHELL_ENABLE_CUSTOM_TASKVIEW=$taskViewOpt && `"$cmake`" --build `"$buildDir`" --clean-first"
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE

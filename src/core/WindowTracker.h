@@ -42,6 +42,7 @@ public:
     void HandleShellHookMessage(WPARAM wParam, LPARAM lParam);
 
     const std::vector<TrackedWindow>& GetWindows() const { return windows_; }
+    std::vector<TrackedWindow> GetWindowsMru() const;
 
     static bool IsTaskbarWindow(HWND hwnd);
     static void ActivateOrToggleWindow(HWND hwnd);
@@ -62,6 +63,7 @@ public:
 
     void SetOnChanged(std::function<void()> cb) { onChanged_ = std::move(cb); }
     void SetOnGeometryChanged(std::function<void()> cb) { onGeometryChanged_ = std::move(cb); }
+    void SetSuppressNativeShellUi(bool suppressStartMenu);
 
 private:
     static void CALLBACK WinEventProc(
@@ -78,6 +80,8 @@ private:
     void UpsertWindow(HWND hwnd);
     void RemoveWindow(HWND hwnd);
     void UpdateForeground(HWND fgHwnd);
+    void TouchMru(HWND hwnd);
+    void TrySuppressNativeShellWindow(HWND hwnd);
     bool ExtractWindowIcon(HWND hwnd, const std::wstring& exePath, IconPixels& outPixels);
     static std::wstring QueryProcessPath(DWORD pid);
     void NotifyChanged();
@@ -91,9 +95,11 @@ private:
     HWINEVENTHOOK eventHook2_ = nullptr;
 
     std::vector<TrackedWindow> windows_;
+    std::vector<HWND> mruOrder_;
     std::unordered_map<std::wstring, IconPixels> exeIconCache_;
     std::function<void()> onChanged_;
     std::function<void()> onGeometryChanged_;
+    bool suppressStartMenu_ = false;
 };
 
 } // namespace PaperShell

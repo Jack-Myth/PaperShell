@@ -1,4 +1,5 @@
 #include "core/WindowTracker.h"
+#include "core/AppCatalog.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -62,6 +63,7 @@ void WindowTracker::Shutdown() {
         instance_ = nullptr;
     }
     windows_.clear();
+    mruOrder_.clear();
 }
 
 bool WindowTracker::IsTaskbarWindow(HWND hwnd) {
@@ -143,6 +145,22 @@ void WindowTracker::RefreshAll() {
         return TRUE;
     }, reinterpret_cast<LPARAM>(this));
 
+    // Prune stale entries from MRU list and append any newly discovered windows
+    mruOrder_.erase(
+        std::remove_if(mruOrder_.begin(), mruOrder_.end(), [this](HWND h) {
+            if (!IsWindow(h)) return true;
+            return std::none_of(windows_.begin(), windows_.end(), [h](const TrackedWindow& w) {
+                return w.hwnd == h;
+            });
+        }),
+        mruOrder_.end()
+    );
+    for (const auto& w : windows_) {
+        if (std::find(mruOrder_.begin(), mruOrder_.end(), w.hwnd) == mruOrder_.end()) {
+            mruOrder_.push_back(w.hwnd);
+        }
+    }
+
     UpdateForeground(GetForegroundWindow());
     NotifyChanged();
 }
@@ -202,12 +220,14 @@ void CALLBACK WindowTracker::WinEventProc(
 void WindowTracker::OnWinEvent(DWORD event, HWND hwnd) {
     switch (event) {
     case EVENT_SYSTEM_FOREGROUND:
+        TrySuppressNativeShellWindow(hwnd);
         UpdateForeground(hwnd);
         NotifyChanged();
         break;
     case EVENT_OBJECT_SHOW:
     case EVENT_OBJECT_UNCLOAKED:
     case EVENT_SYSTEM_MINIMIZEEND:
+        TrySuppressNativeShellWindow(hwnd);
         if (IsTaskbarWindow(hwnd)) {
             UpsertWindow(hwnd);
             NotifyChanged();
@@ -287,7 +307,13 @@ void WindowTracker::UpsertWindow(HWND hwnd) {
     item.isActive = (GetForegroundWindow() == hwnd);
     ExtractWindowIcon(hwnd, item.exePath, item.icon);
 
+    bool isActive = item.isActive;
     windows_.push_back(std::move(item));
+    if (isActive) {
+        TouchMru(hwnd);
+    } else if (std::find(mruOrder_.begin(), mruOrder_.end(), hwnd) == mruOrder_.end()) {
+        mruOrder_.push_back(hwnd);
+    }
 }
 
 void WindowTracker::RemoveWindow(HWND hwnd) {
@@ -295,18 +321,56 @@ void WindowTracker::RemoveWindow(HWND hwnd) {
         return w.hwnd == hwnd || !IsWindow(w.hwnd);
     });
     windows_.erase(it, windows_.end());
+
+    auto mit = std::remove_if(mruOrder_.begin(), mruOrder_.end(), [hwnd](HWND h) {
+        return h == hwnd || !IsWindow(h);
+    });
+    mruOrder_.erase(mit, mruOrder_.end());
+}
+
+void WindowTracker::TouchMru(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    mruOrder_.erase(std::remove(mruOrder_.begin(), mruOrder_.end(), hwnd), mruOrder_.end());
+    mruOrder_.insert(mruOrder_.begin(), hwnd);
+}
+
+std::vector<TrackedWindow> WindowTracker::GetWindowsMru() const {
+    std::vector<TrackedWindow> out;
+    out.reserve(windows_.size());
+
+    for (HWND h : mruOrder_) {
+        if (!IsWindow(h)) continue;
+        for (const auto& w : windows_) {
+            if (w.hwnd == h) {
+                out.push_back(w);
+                break;
+            }
+        }
+    }
+    for (const auto& w : windows_) {
+        if (!IsWindow(w.hwnd)) continue;
+        if (std::find(mruOrder_.begin(), mruOrder_.end(), w.hwnd) == mruOrder_.end()) {
+            out.push_back(w);
+        }
+    }
+    return out;
 }
 
 void WindowTracker::UpdateForeground(HWND fgHwnd) {
     if (fgHwnd && IsTaskbarWindow(fgHwnd)) {
         UpsertWindow(fgHwnd);
     }
+    bool foundFg = false;
     for (auto& w : windows_) {
         w.isActive = (w.hwnd == fgHwnd);
         if (w.isActive) {
             w.isFlashing = false;
             w.isMinimized = false;
+            foundFg = true;
         }
+    }
+    if (foundFg) {
+        TouchMru(fgHwnd);
     }
 }
 
@@ -605,8 +669,7 @@ void WindowTracker::RunAsAdmin(const std::wstring& exePath) {
 
 void WindowTracker::OpenFileLocation(const std::wstring& exePath) {
     if (exePath.empty()) return;
-    std::wstring args = L"/select,\"" + exePath + L"\"";
-    ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    AppCatalog::OpenContainingFolder(exePath);
 }
 
 std::wstring WindowTracker::QueryFriendlyAppName(const std::wstring& exePath, const std::wstring& fallbackTitle) {
@@ -647,6 +710,37 @@ std::wstring WindowTracker::QueryFriendlyAppName(const std::wstring& exePath, co
         if (!name.empty()) return name;
     }
     return fallbackTitle;
+}
+
+void WindowTracker::SetSuppressNativeShellUi(bool suppressStartMenu) {
+    suppressStartMenu_ = suppressStartMenu;
+}
+
+void WindowTracker::TrySuppressNativeShellWindow(HWND hwnd) {
+    if (!suppressStartMenu_ || !hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) {
+        return;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return;
+
+    // Fast class pre-check before opening process handle
+    wchar_t cls[128]{};
+    GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
+    if (wcscmp(cls, L"Windows.UI.Core.CoreWindow") != 0 &&
+        wcscmp(cls, L"XamlExplorerHostIslandWindow") != 0) {
+        return;
+    }
+
+    std::wstring exePath = QueryProcessPath(pid);
+    if (exePath.empty()) return;
+    size_t slash = exePath.find_last_of(L"\\/");
+    const wchar_t* exeName = (slash != std::wstring::npos) ? (exePath.c_str() + slash + 1) : exePath.c_str();
+
+    if (_wcsicmp(exeName, L"StartMenuExperienceHost.exe") == 0) {
+        ShowWindowAsync(hwnd, SW_HIDE);
+    }
 }
 
 void WindowTracker::NotifyChanged() {

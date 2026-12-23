@@ -22,6 +22,8 @@ void HotkeyManager::Shutdown() {
     }
     winDown_ = false;
     winComboUsed_ = false;
+    winTabSwallowed_ = false;
+    winTabUsedThisChord_ = false;
     activeWinVk_ = 0;
 }
 
@@ -49,23 +51,33 @@ LRESULT CALLBACK HotkeyManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, L
             }
         }
 
+        // Swallow Tab release belonging to an intercepted Win+Tab so it never leaks to ShellAppRuntime
+        if (isKeyUp && kb->vkCode == VK_TAB && instance_->winTabSwallowed_) {
+            instance_->winTabSwallowed_ = false;
+            return 1;
+        }
+
         bool isWinKey = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
         if (isWinKey) {
             if (isKeyDown) {
                 if (!instance_->winDown_) {
                     instance_->winDown_ = true;
                     instance_->winComboUsed_ = false;
+                    instance_->winTabUsedThisChord_ = false;
                     instance_->activeWinVk_ = kb->vkCode;
                 }
             } else if (isKeyUp && instance_->winDown_) {
                 bool wasSolo = !instance_->winComboUsed_;
+                bool hadWinTab = instance_->winTabUsedThisChord_;
                 instance_->winDown_ = false;
                 instance_->winComboUsed_ = false;
+                instance_->winTabSwallowed_ = false;
+                instance_->winTabUsedThisChord_ = false;
                 instance_->activeWinVk_ = 0;
 
-                if (wasSolo) {
+                if (wasSolo || hadWinTab) {
                     // Send a harmless masked virtual key (0xFF) before releasing Win so Windows
-                    // does NOT trigger Explorer's native Start Menu, then toggle PaperShell Start.
+                    // does NOT treat the Win release as a solo Start trigger.
                     INPUT mask[2]{};
                     mask[0].type = INPUT_KEYBOARD;
                     mask[0].ki.wVk = 0xFF;
@@ -74,13 +86,25 @@ LRESULT CALLBACK HotkeyManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, L
                     mask[1].ki.dwFlags = KEYEVENTF_KEYUP;
                     SendInput(2, mask, sizeof(INPUT));
 
-                    if (instance_->targetHwnd_) {
+                    if (wasSolo && instance_->targetHwnd_) {
                         PostMessageW(instance_->targetHwnd_, WM_PAPERSHELL_TOGGLE_START, 0, 0);
                     }
                 }
             }
         } else if (isKeyDown && instance_->winDown_) {
             instance_->winComboUsed_ = true;
+            if (kb->vkCode == VK_TAB) {
+                // Always take over Win+Tab with PaperShell's Task View so native TaskView never
+                // runs without explorer.exe and wedges ShellAppRuntime's native Alt+Tab.
+                if (!instance_->winTabSwallowed_) {
+                    instance_->winTabSwallowed_ = true;
+                    instance_->winTabUsedThisChord_ = true;
+                    if (instance_->targetHwnd_) {
+                        PostMessageW(instance_->targetHwnd_, WM_PAPERSHELL_TOGGLE_TASKVIEW, 0, 0);
+                    }
+                }
+                return 1;
+            }
         }
     }
 

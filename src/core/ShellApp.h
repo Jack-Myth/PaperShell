@@ -10,9 +10,11 @@
 #include "core/WindowTracker.h"
 #include "render/D2DContext.h"
 #include "ui/DockWindow.h"
+#include "ui/HotCornerManager.h"
 #include "ui/SettingsWindow.h"
 #include "ui/StartScreenWindow.h"
 #include "ui/StickyNoteEditorWindow.h"
+#include "ui/TaskViewWindow.h"
 #include "ui/TopBarWindow.h"
 
 #include <windows.h>
@@ -43,9 +45,12 @@ private:
 
     void HideExplorerTaskbars();
     void InitializeHardShellEnvironment();
+    void LaunchHardShellSystemHelpers();
     void CleanupHardShellEnvironment();
-    void LaunchStartupAppsOnce();
+    void LaunchStartupAppsOnce(bool includeRegistryRun);
     void ApplyAllSettings(const ShellSettings& updated, bool rebuildTextures);
+    void ExecuteHotCornerAction(HotCornerAction action);
+    void ToggleDesktopWindows();
 
     HINSTANCE hInst_ = nullptr;
     HWND controlHwnd_ = nullptr;
@@ -69,9 +74,13 @@ private:
 
     TopBarWindow topBar_;
     DockWindow dock_;
+    HotCornerManager hotCorners_;
+    TaskViewWindow taskView_;
     StartScreenWindow startScreen_;
     SettingsWindow settingsWindow_;
     StickyNoteEditorWindow noteEditor_;
+    bool startScreenVisible_ = false;
+    bool taskViewVisible_ = false;
 };
 
 } // namespace PaperShell

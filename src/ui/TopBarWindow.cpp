@@ -194,6 +194,27 @@ void TopBarWindow::SetStartMenuOpen(bool open) {
     if (open) HideFlyouts();
     if (startOpen_ != open) {
         startOpen_ = open;
+        UpdateFullscreenVisibility();
+        Invalidate();
+    }
+}
+
+void TopBarWindow::UpdateFullscreenVisibility() {
+    if (!hwnd_ || !appBar_) return;
+    bool shouldHide = !startOpen_ && appBar_->IsFullscreenAppActive(hwnd_);
+    if (shouldHide == hiddenForFullscreen_) return;
+
+    hiddenForFullscreen_ = shouldHide;
+    if (hiddenForFullscreen_) {
+        HideFlyouts();
+        ShowWindow(hwnd_, SW_HIDE);
+    } else {
+        SetWindowPos(
+            hwnd_,
+            HWND_TOPMOST,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        );
         Invalidate();
     }
 }
@@ -231,7 +252,7 @@ void TopBarWindow::ApplySettings(const ShellSettings& settings, bool rebuildText
 }
 
 void TopBarWindow::Invalidate() {
-    if (hwnd_) Render();
+    if (hwnd_ && !hiddenForFullscreen_) Render();
 }
 
 void TopBarWindow::UpdateClockText(bool forceRedraw) {
@@ -946,6 +967,7 @@ LRESULT TopBarWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
         } else if (wParam == kTimerFastStatus) {
+            UpdateFullscreenVisibility();
             if (sysStatus_ && sysStatus_->Refresh(false)) {
                 if (flyout_.IsVisible() && flyout_.CurrentMode() == TrayFlyoutWindow::Mode::Volume) {
                     flyout_.RefreshIfVisible();

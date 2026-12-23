@@ -62,6 +62,13 @@ private:
     HWND chkDockAvoidFs_ = nullptr;
     HWND slDockIconSize_ = nullptr, lbDockIconSize_ = nullptr;
     HWND slDockHideDelay_ = nullptr, lbDockHideDelay_ = nullptr;
+
+    HWND cbHcTopLeft_ = nullptr;
+    HWND cbHcTopRight_ = nullptr;
+    HWND slHcDelay_ = nullptr, lbHcDelay_ = nullptr;
+    HWND edFileManagerApp_ = nullptr;
+    HWND chkShowDesktopThisPC_ = nullptr;
+    HWND chkShowDesktopRecycleBin_ = nullptr;
 };
 
 } // namespace PaperShell

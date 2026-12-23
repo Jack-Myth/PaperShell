@@ -1,8 +1,11 @@
 #include "ui/SettingsWindow.h"
+#include "core/AppCatalog.h"
 
 #include <commctrl.h>
+#include <commdlg.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -33,6 +36,15 @@ enum CtrlId : int {
     ID_CHK_DOCK_AVOID_FS   = 5023,
     ID_SL_DOCK_ICON_SIZE   = 5024,
     ID_SL_DOCK_HIDE_DELAY  = 5025,
+
+    ID_CB_HC_TOPLEFT       = 5031,
+    ID_CB_HC_TOPRIGHT      = 5032,
+    ID_SL_HC_DELAY         = 5033,
+    ID_EDIT_FILE_MGR_APP   = 5034,
+    ID_BTN_BROWSE_FILE_MGR = 5035,
+    ID_BTN_RESET_FILE_MGR  = 5036,
+    ID_CHK_SHOW_THISPC     = 5037,
+    ID_CHK_SHOW_RECYCLEBIN = 5038,
 
     ID_BTN_RESET           = 5090,
     ID_BTN_OPEN_CFG_DIR    = 5091,
@@ -75,10 +87,13 @@ void SettingsWindow::Show(HINSTANCE hInst, const ShellSettings& currentSettings)
     dpi_ = GetDpiForSystem();
     bgBrush_ = CreateSolidBrush(RGB(246, 244, 238));
 
+    int groupH = 182;
+    int footerY = 648 + groupH + 14;
+
     int winW = S(590);
-    int winH = S(734);
+    int winH = S(footerY + 82);
     int sx = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
-    int sy = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
+    int sy = std::max(12, (GetSystemMetrics(SM_CYSCREEN) - winH) / 2);
 
     hwnd_ = CreateWindowExW(
         WS_EX_APPWINDOW,
@@ -174,11 +189,36 @@ void SettingsWindow::CreateControls() {
     addSliderRow(576, L"Dock 图标大小",             ID_SL_DOCK_ICON_SIZE,   28, 96, slDockIconSize_, lbDockIconSize_);
     addSliderRow(606, L"Dock 离开后隐藏延迟",       ID_SL_DOCK_HIDE_DELAY,  100, 1200, slDockHideDelay_, lbDockHideDelay_);
 
+    // --- Section 4: Desktop & Hot Corners ---
+    int groupH = 182;
+
+    makeCtrl(L"BUTTON", L"桌面与屏幕触发角", BS_GROUPBOX, 14, 648, 548, groupH, 0, true);
+    addComboRow (672, L"左上角触发动作",            ID_CB_HC_TOPLEFT,       {
+        L"关闭",
+        L"打开开始屏幕",
+        L"打开任务视图（窗口平铺）",
+        L"显示桌面（全部最小化）"
+    }, cbHcTopLeft_);
+    addComboRow (704, L"右上角触发动作",            ID_CB_HC_TOPRIGHT,      {
+        L"关闭",
+        L"打开开始屏幕",
+        L"打开任务视图（窗口平铺）",
+        L"显示桌面（全部最小化）"
+    }, cbHcTopRight_);
+    addSliderRow(736, L"防误触停留延迟",            ID_SL_HC_DELAY,         0, 500, slHcDelay_, lbHcDelay_);
+    makeCtrl(L"STATIC", L"替换文件管理器", SS_LEFT | SS_CENTERIMAGE, 28, 768, 165, 24, 0);
+    edFileManagerApp_ = makeCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_READONLY, 198, 768, 224, 24, ID_EDIT_FILE_MGR_APP);
+    makeCtrl(L"BUTTON", L"浏览…", BS_PUSHBUTTON | WS_TABSTOP, 428, 767, 58, 26, ID_BTN_BROWSE_FILE_MGR);
+    makeCtrl(L"BUTTON", L"默认",  BS_PUSHBUTTON | WS_TABSTOP, 490, 767, 56, 26, ID_BTN_RESET_FILE_MGR);
+    chkShowDesktopThisPC_     = makeCtrl(L"BUTTON", L"显示桌面“此电脑”图标", BS_AUTOCHECKBOX | WS_TABSTOP, 28,  798, 210, 24, ID_CHK_SHOW_THISPC);
+    chkShowDesktopRecycleBin_ = makeCtrl(L"BUTTON", L"显示桌面“回收站”图标", BS_AUTOCHECKBOX | WS_TABSTOP, 252, 798, 210, 24, ID_CHK_SHOW_RECYCLEBIN);
+
     // --- Footer Action Buttons ---
-    makeCtrl(L"BUTTON", L"恢复默认",     BS_PUSHBUTTON | WS_TABSTOP, 16,  652, 96,  32, ID_BTN_RESET);
-    makeCtrl(L"BUTTON", L"打开配置目录", BS_PUSHBUTTON | WS_TABSTOP, 122, 652, 118, 32, ID_BTN_OPEN_CFG_DIR);
-    makeCtrl(L"BUTTON", L"打开贴图目录", BS_PUSHBUTTON | WS_TABSTOP, 250, 652, 118, 32, ID_BTN_OPEN_TEX_DIR);
-    makeCtrl(L"BUTTON", L"完成并关闭",   BS_DEFPUSHBUTTON | WS_TABSTOP, 452, 652, 110, 32, ID_BTN_CLOSE, true);
+    int footerY = 648 + groupH + 14;
+    makeCtrl(L"BUTTON", L"恢复默认",     BS_PUSHBUTTON | WS_TABSTOP, 16,  footerY, 96,  32, ID_BTN_RESET);
+    makeCtrl(L"BUTTON", L"打开配置目录", BS_PUSHBUTTON | WS_TABSTOP, 122, footerY, 118, 32, ID_BTN_OPEN_CFG_DIR);
+    makeCtrl(L"BUTTON", L"打开贴图目录", BS_PUSHBUTTON | WS_TABSTOP, 250, footerY, 118, 32, ID_BTN_OPEN_TEX_DIR);
+    makeCtrl(L"BUTTON", L"完成并关闭",   BS_DEFPUSHBUTTON | WS_TABSTOP, 452, footerY, 110, 32, ID_BTN_CLOSE, true);
 }
 
 void SettingsWindow::SyncControlsFromSettings() {
@@ -205,6 +245,15 @@ void SettingsWindow::SyncControlsFromSettings() {
     SendMessageW(slDockIconSize_, TBM_SETPOS, TRUE, settings_.dockIconSizeDip);
     SendMessageW(slDockHideDelay_, TBM_SETPOS, TRUE, settings_.dockHideDelayMs);
 
+    SendMessageW(cbHcTopLeft_, CB_SETCURSEL, static_cast<WPARAM>(settings_.hotCornerTopLeft), 0);
+    SendMessageW(cbHcTopRight_, CB_SETCURSEL, static_cast<WPARAM>(settings_.hotCornerTopRight), 0);
+    SendMessageW(slHcDelay_, TBM_SETPOS, TRUE, settings_.hotCornerDelayMs);
+    if (edFileManagerApp_) {
+        SetWindowTextW(edFileManagerApp_, settings_.fileManagerAppPath.empty() ? L"默认（Windows 文件资源管理器）" : settings_.fileManagerAppPath.c_str());
+    }
+    SendMessageW(chkShowDesktopThisPC_, BM_SETCHECK, settings_.showDesktopThisPC ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(chkShowDesktopRecycleBin_, BM_SETCHECK, settings_.showDesktopRecycleBin ? BST_CHECKED : BST_UNCHECKED, 0);
+
     UpdateValueLabels();
     syncing_ = false;
 }
@@ -226,6 +275,7 @@ void SettingsWindow::UpdateValueLabels() {
     setFmt(lbTopBarHeight_,    L"%d px",  settings_.topBarHeightDip);
     setFmt(lbDockIconSize_,    L"%d px",  settings_.dockIconSizeDip);
     setFmt(lbDockHideDelay_,   L"%d ms",  settings_.dockHideDelayMs);
+    setFmt(lbHcDelay_,         L"%d ms",  settings_.hotCornerDelayMs);
 }
 
 void SettingsWindow::NotifyChanged(bool rebuildTextures) {
@@ -289,6 +339,7 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         else if (src == slTopBarHeight_) settings_.topBarHeightDip = pos;
         else if (src == slDockIconSize_) settings_.dockIconSizeDip = pos;
         else if (src == slDockHideDelay_) settings_.dockHideDelayMs = pos;
+        else if (src == slHcDelay_) settings_.hotCornerDelayMs = pos;
 
         NotifyChanged(rebuildTex);
         return 0;
@@ -313,6 +364,8 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 settings_.dockDisplayMode = static_cast<DockDisplayMode>(sel);
                 settings_.dockAutoHide = (settings_.dockDisplayMode != DockDisplayMode::AlwaysVisible);
             }
+            else if (id == ID_CB_HC_TOPLEFT) settings_.hotCornerTopLeft = static_cast<HotCornerAction>(sel);
+            else if (id == ID_CB_HC_TOPRIGHT) settings_.hotCornerTopRight = static_cast<HotCornerAction>(sel);
             NotifyChanged(false);
             return 0;
         }
@@ -327,16 +380,48 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (id == ID_CHK_DOCK_AVOID_FS) {
                 settings_.dockAvoidFullscreen = (SendMessageW(chkDockAvoidFs_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 NotifyChanged(false);
+            } else if (id == ID_BTN_BROWSE_FILE_MGR) {
+                wchar_t fileBuf[MAX_PATH * 2]{};
+                if (!settings_.fileManagerAppPath.empty()) {
+                    wcsncpy_s(fileBuf, settings_.fileManagerAppPath.c_str(), _TRUNCATE);
+                }
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd_;
+                ofn.lpstrFilter = L"程序与快捷方式 (*.exe;*.lnk;*.bat;*.cmd)\0*.exe;*.lnk;*.bat;*.cmd\0所有文件 (*.*)\0*.*\0";
+                ofn.lpstrFile = fileBuf;
+                ofn.nMaxFile = ARRAYSIZE(fileBuf);
+                ofn.lpstrTitle = L"选择用于替换文件管理器的程序";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS;
+                if (GetOpenFileNameW(&ofn)) {
+                    settings_.fileManagerAppPath = fileBuf;
+                    if (edFileManagerApp_) {
+                        SetWindowTextW(edFileManagerApp_, settings_.fileManagerAppPath.c_str());
+                    }
+                    NotifyChanged(false);
+                }
+            } else if (id == ID_BTN_RESET_FILE_MGR) {
+                settings_.fileManagerAppPath.clear();
+                if (edFileManagerApp_) {
+                    SetWindowTextW(edFileManagerApp_, L"默认（Windows 文件资源管理器）");
+                }
+                NotifyChanged(false);
+            } else if (id == ID_CHK_SHOW_THISPC) {
+                settings_.showDesktopThisPC = (SendMessageW(chkShowDesktopThisPC_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                NotifyChanged(false);
+            } else if (id == ID_CHK_SHOW_RECYCLEBIN) {
+                settings_.showDesktopRecycleBin = (SendMessageW(chkShowDesktopRecycleBin_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                NotifyChanged(false);
             } else if (id == ID_BTN_RESET) {
                 settings_ = ShellSettings::Defaults();
                 SyncControlsFromSettings();
                 NotifyChanged(true);
             } else if (id == ID_BTN_OPEN_CFG_DIR) {
                 std::wstring dir = ShellSettings::GetConfigDir();
-                ShellExecuteW(nullptr, L"open", L"explorer.exe", dir.c_str(), nullptr, SW_SHOWNORMAL);
+                AppCatalog::LaunchFileExplorer(dir);
             } else if (id == ID_BTN_OPEN_TEX_DIR) {
                 std::wstring dir = GetUserTexturesDir();
-                ShellExecuteW(nullptr, L"open", L"explorer.exe", dir.c_str(), nullptr, SW_SHOWNORMAL);
+                AppCatalog::LaunchFileExplorer(dir);
             } else if (id == ID_BTN_CLOSE) {
                 DestroyWindow(hwnd_);
             }

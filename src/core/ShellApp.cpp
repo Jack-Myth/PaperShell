@@ -1,5 +1,6 @@
 #include "core/ShellApp.h"
 
+#include <dwmapi.h>
 #include <knownfolders.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -146,6 +147,11 @@ void LaunchCommandLineString(const std::wstring& rawCmd) {
     // Never launch another PaperShell instance from Run key
     if (file.find(L"PaperShell") != std::wstring::npos) return;
 
+    // Skip if the executable is already running (prevents double-launch dialogs like ProxyBridge)
+    size_t slash = file.find_last_of(L"\\/");
+    std::wstring exeName = (slash != std::wstring::npos) ? file.substr(slash + 1) : file;
+    if (!exeName.empty() && IsProcessRunningByName(exeName.c_str())) return;
+
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.lpVerb = L"open";
@@ -199,6 +205,7 @@ void RunStartupFolder(REFKNOWNFOLDERID folderId, HKEY approvedRoot) {
         if (IsStartupItemDisabledByApproved(approvedRoot, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder", fname)) {
             continue;
         }
+        if (fname.find(L"PaperShell") != std::wstring::npos) continue;
         std::wstring full = dir + L"\\" + fname;
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
@@ -210,6 +217,22 @@ void RunStartupFolder(REFKNOWNFOLDERID folderId, HKEY approvedRoot) {
     } while (FindNextFileW(hFind, &fd));
 
     FindClose(hFind);
+}
+
+void SignalShellDesktopSwitchEvent() {
+    HANDLE hSwitch = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"ShellDesktopSwitchEvent");
+    if (hSwitch) {
+        SetEvent(hSwitch);
+        CloseHandle(hSwitch);
+    }
+}
+
+void SignalDesktopReadyEvent() {
+    HANDLE hReady = CreateEventW(nullptr, TRUE, FALSE, L"Local\\PaperShell_DesktopReady");
+    if (hReady) {
+        SetEvent(hReady);
+        CloseHandle(hReady);
+    }
 }
 
 } // namespace
@@ -269,6 +292,7 @@ void ShellApp::HideExplorerTaskbars() {
 bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
     hInst_ = hInst;
     settings_.Load();
+    AppCatalog::SetFileManagerOverride(settings_.fileManagerAppPath);
 
     // Detect whether Windows Explorer's taskbar is already running
     HWND existingTray = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -279,6 +303,20 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
     } else {
         hardShellMode_ = (existingTray == nullptr);
     }
+
+    // Guarantee logon can never hang on the Welcome screen if Initialize() returns false early
+    struct LogonEventFailsafe {
+        bool& hardShell;
+        bool committed = false;
+        ~LogonEventFailsafe() {
+            if (!committed) {
+                if (hardShell) {
+                    SignalShellDesktopSwitchEvent();
+                }
+                SignalDesktopReadyEvent();
+            }
+        }
+    } logonFailsafe{ hardShellMode_ };
 
     // Create hidden control window for global messages (ShellHook, Hotkeys, Catalog Ready)
     WNDCLASSEXW wc{};
@@ -304,9 +342,9 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
     if (!hardShellMode_) {
         HideExplorerTaskbars();
     } else {
-        // Hard Shell Mode: paint user wallpaper on bottom-most desktop host
-        // and initialize core Windows Shell interfaces (ARW_HIDE, Taskman/ShellWindow, ShellAppRuntime/IME)
-        desktopHost_.Initialize(hInst_, d2d_);
+        // Hard Shell Mode: paint user wallpaper + desktop icons on bottom-most desktop host
+        // and initialize core Windows Shell interfaces (ARW_HIDE, ShellAppRuntime/IME)
+        desktopHost_.Initialize(hInst_, d2d_, settings_);
         InitializeHardShellEnvironment();
     }
 
@@ -322,11 +360,18 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
 
     // Initialize Window Tracker
     windowTracker_.Initialize(controlHwnd_, d2d_.GetWICFactory());
+    windowTracker_.SetSuppressNativeShellUi(hardShellMode_);
     windowTracker_.SetOnChanged([this]() {
+        topBar_.UpdateFullscreenVisibility();
         dock_.RefreshItems();
+        taskView_.OnWindowsChanged();
     });
     windowTracker_.SetOnGeometryChanged([this]() {
+        topBar_.UpdateFullscreenVisibility();
         dock_.OnWindowGeometryChanged();
+    });
+    appBar_.SetOnFullscreenChanged([this](bool) {
+        topBar_.UpdateFullscreenVisibility();
     });
 
     // Initialize Top Status Bar (Left: Start | Center: Clock | Right: Tray + System Status)
@@ -343,6 +388,17 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
     if (!startScreen_.Initialize(hInst_, d2d_, appCatalog_, settings_)) {
         return false;
     }
+
+    // Initialize Full-Screen Task View (live DWM window tiling)
+    if (!taskView_.Initialize(hInst_, d2d_, windowTracker_, settings_)) {
+        return false;
+    }
+
+    // Initialize Top-Left / Top-Right Hot Corners AFTER TopBar so they sit above TopBar in Z-order
+    hotCorners_.Initialize(hInst_, appBar_, settings_);
+    hotCorners_.onTrigger = [this](HotCornerAction action) {
+        ExecuteHotCornerAction(action);
+    };
 
     settingsWindow_.onSettingsChanged = [this](const ShellSettings& updated, bool rebuildTextures) {
         ApplyAllSettings(updated, rebuildTextures);
@@ -361,6 +417,7 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
 
     // Wire callbacks cleanly
     desktopHost_.onOpenStart = [this]() {
+        taskView_.Close();
         dock_.ForceHide();
         startScreen_.Toggle();
     };
@@ -375,6 +432,7 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
     }
 
     topBar_.onToggleStart = [this]() {
+        taskView_.Close();
         dock_.ForceHide();
         startScreen_.Toggle();
     };
@@ -405,8 +463,19 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
     dock_.onOpenSettings = openSettings;
 
     startScreen_.onVisibilityChanged = [this](bool visible) {
+        startScreenVisible_ = visible;
+        if (visible) {
+            taskView_.Close();
+        }
         topBar_.SetStartMenuOpen(visible);
-        dock_.SetStartScreenVisible(visible);
+        dock_.SetStartScreenVisible(visible || taskViewVisible_);
+    };
+    taskView_.onVisibilityChanged = [this](bool visible) {
+        taskViewVisible_ = visible;
+        if (visible) {
+            startScreen_.Close();
+        }
+        dock_.SetStartScreenVisible(visible || startScreenVisible_);
     };
     startScreen_.onOpenFileExplorer = []() {
         AppCatalog::LaunchFileExplorer();
@@ -434,7 +503,7 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
     // Start async scan of all Win32 & UWP apps via SHELL:AppsFolder
     appCatalog_.StartAsyncScan(controlHwnd_, WM_PAPERSHELL_CATALOG_READY);
 
-    // Install low-level keyboard hook for solo Win key & Ctrl+Alt+Shift+E emergency exit
+    // Install low-level keyboard hook for solo Win key, Win+Tab Task View, & Ctrl+Alt+Shift+E emergency exit
     hotkeyManager_.Initialize(controlHwnd_);
 
     // Follow-up TaskbarCreated broadcast after TopBar is ready so late-responding tray apps register
@@ -442,6 +511,23 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
     if (hardShellMode_) {
         SetTimer(controlHwnd_, kTimerHardStartup, 1400, nullptr);
     }
+
+    // Flush DWM so DesktopHost (wallpaper), TopBar, and Dock first frames are already composited
+    // behind the Welcome screen before ShellAppRuntime.exe starts or we switch desktops.
+    DwmFlush();
+    if (hardShellMode_) {
+        LaunchHardShellSystemHelpers();
+        // Wait briefly for ShellAppRuntime.exe to finish SetShellWindow(Progman) and push
+        // its blank Progman underneath PaperShellDesktop while still behind the Welcome screen.
+        const ULONGLONG deadline = GetTickCount64() + 600;
+        while (GetShellWindow() == nullptr && GetTickCount64() < deadline) {
+            Sleep(25);
+        }
+        DwmFlush();
+        SignalShellDesktopSwitchEvent();
+    }
+    SignalDesktopReadyEvent();
+    logonFailsafe.committed = true;
 
     return true;
 }
@@ -453,7 +539,9 @@ void ShellApp::InitializeHardShellEnvironment() {
         hasSavedMinimizedMetrics_ = true;
     }
     EnsureMinimizedWindowsHidden();
+}
 
+void ShellApp::LaunchHardShellSystemHelpers() {
     // 2. Launch Windows 10/11 official custom-shell Immersive/UWP runtime (ShellAppRuntime.exe)
     // and ensure Text Services Framework (ctfmon.exe) is active.
     // CRITICAL: Do NOT call SetShellWindow() or SetTaskmanWindow() before ShellAppRuntime.exe starts!
@@ -468,7 +556,7 @@ void ShellApp::CleanupHardShellEnvironment() {
     // Intentionally keep ARW_HIDE and ShellAppRuntime intact when transitioning to Explorer
 }
 
-void ShellApp::LaunchStartupAppsOnce() {
+void ShellApp::LaunchStartupAppsOnce(bool includeRegistryRun) {
     // Only run startup items once per logon session (guard with a session-local kernel event)
     HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, L"Local\\PaperShell_HardShell_StartupDispatched");
     if (!ev) return;
@@ -476,20 +564,25 @@ void ShellApp::LaunchStartupAppsOnce() {
         CloseHandle(ev);
         return;
     }
-    // Intentionally keep handle open? Actually we can close once we mark via global atom or keep a static handle.
     static HANDLE sSessionGuard = nullptr;
     sSessionGuard = ev;
 
-    RunStartupRegistryKey(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
-    );
-    RunStartupRegistryKey(
-        HKEY_LOCAL_MACHINE,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
-    );
+    // Registry Run keys are normally dispatched by ShellAppRuntime.exe; only fall back if it isn't running.
+    if (includeRegistryRun) {
+        RunStartupRegistryKey(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+        );
+        RunStartupRegistryKey(
+            HKEY_LOCAL_MACHINE,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+        );
+    }
+
+    // ShellAppRuntime.exe does NOT dispatch the Start Menu Startup folders (User / Common),
+    // so PaperShell always dispatches them once per logon session!
     RunStartupFolder(FOLDERID_Startup, HKEY_CURRENT_USER);
     RunStartupFolder(FOLDERID_CommonStartup, HKEY_LOCAL_MACHINE);
 }
@@ -505,17 +598,72 @@ int ShellApp::RunMessageLoop() {
 
 void ShellApp::ApplyAllSettings(const ShellSettings& updated, bool rebuildTextures) {
     settings_ = updated;
+    AppCatalog::SetFileManagerOverride(settings_.fileManagerAppPath);
+    windowTracker_.SetSuppressNativeShellUi(hardShellMode_);
+    desktopHost_.ApplySettings(settings_);
     topBar_.ApplySettings(settings_, rebuildTextures);
     dock_.ApplySettings(settings_, rebuildTextures);
+    hotCorners_.ApplySettings(settings_);
+    taskView_.ApplySettings(settings_, rebuildTextures);
     startScreen_.ApplySettings(settings_, rebuildTextures);
+}
+
+void ShellApp::ToggleDesktopWindows() {
+    bool hasRestored = false;
+    for (const auto& w : windowTracker_.GetWindows()) {
+        if (w.hwnd && IsWindow(w.hwnd) && !IsIconic(w.hwnd)) {
+            hasRestored = true;
+            break;
+        }
+    }
+    if (hasRestored) {
+        for (const auto& w : windowTracker_.GetWindows()) {
+            if (w.hwnd && IsWindow(w.hwnd) && !IsIconic(w.hwnd)) {
+                WindowTracker::MinimizeWindow(w.hwnd);
+            }
+        }
+    } else {
+        for (const auto& w : windowTracker_.GetWindows()) {
+            if (w.hwnd && IsWindow(w.hwnd) && IsIconic(w.hwnd)) {
+                ShowWindowAsync(w.hwnd, SW_RESTORE);
+            }
+        }
+    }
+}
+
+void ShellApp::ExecuteHotCornerAction(HotCornerAction action) {
+    switch (action) {
+    case HotCornerAction::StartScreen:
+        taskView_.Close();
+        dock_.ForceHide();
+        startScreen_.Toggle();
+        break;
+    case HotCornerAction::TaskView:
+        startScreen_.Close();
+        dock_.ForceHide();
+        taskView_.Toggle();
+        break;
+    case HotCornerAction::ShowDesktop:
+        startScreen_.Close();
+        taskView_.Close();
+        ToggleDesktopWindows();
+        break;
+    case HotCornerAction::None:
+    default:
+        break;
+    }
 }
 
 void ShellApp::Shutdown() {
     if (shutdownDone_) return;
     shutdownDone_ = true;
+    SignalShellDesktopSwitchEvent();
+    SignalDesktopReadyEvent();
 
     hotkeyManager_.Shutdown();
     appCatalog_.Shutdown();
+    hotCorners_.Shutdown();
+    taskView_.Shutdown();
     noteEditor_.Shutdown();
     settingsWindow_.Shutdown();
     startScreen_.Shutdown();
@@ -578,14 +726,25 @@ LRESULT ShellApp::HandleControlMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             LaunchSystemHelperIfNotRunning(L"ShellAppRuntime.exe", L"ShellAppRuntime.exe");
             EnsureMinimizedWindowsHidden();
             trayService_.RequestRebroadcast();
-            LaunchStartupAppsOnce();
+            // ShellAppRuntime.exe dispatches HKLM/HKCU\Run, but NOT the Startup folders (User/Common).
+            // Always dispatch Startup folders once per logon session, and only fall back to Registry Run
+            // when ShellAppRuntime.exe is unavailable.
+            bool shellAppRuntimeRunning = IsProcessRunningByName(L"ShellAppRuntime.exe");
+            LaunchStartupAppsOnce(!shellAppRuntimeRunning);
             return 0;
         }
         break;
 
     case WM_PAPERSHELL_TOGGLE_START:
+        taskView_.Close();
         dock_.ForceHide();
         startScreen_.Toggle();
+        return 0;
+
+    case WM_PAPERSHELL_TOGGLE_TASKVIEW:
+        startScreen_.Close();
+        dock_.ForceHide();
+        taskView_.Toggle();
         return 0;
 
     case WM_PAPERSHELL_EMERGENCY_EXIT:

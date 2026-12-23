@@ -38,6 +38,8 @@ add_executable(PaperShell WIN32
     src/core/HotkeyManager.cpp
     src/core/DesktopHost.h
     src/core/DesktopHost.cpp
+    src/core/DesktopIconModel.h
+    src/core/DesktopIconModel.cpp
     src/core/ShellApp.h
     src/core/ShellApp.cpp
     src/ui/TopBarWindow.h
@@ -48,6 +50,10 @@ add_executable(PaperShell WIN32
     src/ui/DockPreviewWindow.cpp
     src/ui/DockWindow.h
     src/ui/DockWindow.cpp
+    src/ui/HotCornerManager.h
+    src/ui/HotCornerManager.cpp
+    src/ui/TaskViewWindow.h
+    src/ui/TaskViewWindow.cpp
     src/ui/StartScreenWindow.h
     src/ui/StartScreenWindow.cpp
     src/ui/SettingsWindow.h
@@ -83,6 +89,7 @@ if (MSVC)
     target_link_options(PaperShell PRIVATE
         /SUBSYSTEM:WINDOWS
         /MANIFEST:EMBED
+        /MANIFESTUAC:NO
         /MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest
     )
 endif()
@@ -119,3 +126,30 @@ add_custom_command(TARGET PaperShell POST_BUILD
         "${CMAKE_CURRENT_SOURCE_DIR}/resources/textures"
         "$<TARGET_FILE_DIR:PaperShell>/textures"
 )
+
+# Safe Winlogon\Shell trampoline (uiAccess="false") so userinit.exe CreateProcessW succeeds
+# and ShellExecuteExW launches uiAccess="true" PaperShell.exe silently with Medium+UI integrity.
+add_executable(PaperShellBoot WIN32
+    src/boot/PaperShellBoot.cpp
+    resources/boot.manifest
+)
+
+target_compile_definitions(PaperShellBoot PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    _WIN32_WINNT=0x0A00
+)
+
+if (MSVC)
+    target_compile_options(PaperShellBoot PRIVATE /W4 /utf-8 /permissive-)
+    target_link_options(PaperShellBoot PRIVATE
+        /SUBSYSTEM:WINDOWS
+        /MANIFEST:EMBED
+        /MANIFESTUAC:NO
+        /MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/boot.manifest
+    )
+endif()
+
+target_link_libraries(PaperShellBoot PRIVATE shell32 user32)

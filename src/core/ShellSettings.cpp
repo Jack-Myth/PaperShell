@@ -10,6 +10,28 @@
 
 namespace PaperShell {
 
+namespace {
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+} // namespace
+
 std::wstring ShellSettings::GetConfigDir() {
     PWSTR appData = nullptr;
     std::wstring dir;
@@ -42,6 +64,11 @@ bool ShellSettings::Load() {
         std::string key = line.substr(0, eq);
         std::string val = line.substr(eq + 1);
 
+        if (key == "fileManagerAppPath" || key == "desktopThisPcAppPath") {
+            fileManagerAppPath = Utf8ToWide(val);
+            continue;
+        }
+
         try {
             int iv = std::stoi(val);
             if (key == "backdropOpacityPct") backdropOpacityPct = iv;
@@ -64,6 +91,11 @@ bool ShellSettings::Load() {
             else if (key == "dockIconSizeDip") dockIconSizeDip = iv;
             else if (key == "dockHideDelayMs") dockHideDelayMs = iv;
             else if (key == "dockAvoidFullscreen") dockAvoidFullscreen = (iv != 0);
+            else if (key == "hotCornerTopLeft") hotCornerTopLeft = static_cast<HotCornerAction>(iv);
+            else if (key == "hotCornerTopRight") hotCornerTopRight = static_cast<HotCornerAction>(iv);
+            else if (key == "hotCornerDelayMs") hotCornerDelayMs = iv;
+            else if (key == "showDesktopThisPC") showDesktopThisPC = (iv != 0);
+            else if (key == "showDesktopRecycleBin") showDesktopRecycleBin = (iv != 0);
         } catch (...) {
         }
     }
@@ -99,6 +131,14 @@ bool ShellSettings::Save() const {
     out << "dockIconSizeDip=" << clean.dockIconSizeDip << "\n";
     out << "dockHideDelayMs=" << clean.dockHideDelayMs << "\n";
     out << "dockAvoidFullscreen=" << (clean.dockAvoidFullscreen ? 1 : 0) << "\n";
+    out << "hotCornerTopLeft=" << static_cast<int>(clean.hotCornerTopLeft) << "\n";
+    out << "hotCornerTopRight=" << static_cast<int>(clean.hotCornerTopRight) << "\n";
+    out << "hotCornerDelayMs=" << clean.hotCornerDelayMs << "\n";
+    out << "showDesktopThisPC=" << (clean.showDesktopThisPC ? 1 : 0) << "\n";
+    out << "showDesktopRecycleBin=" << (clean.showDesktopRecycleBin ? 1 : 0) << "\n";
+    if (!clean.fileManagerAppPath.empty()) {
+        out << "fileManagerAppPath=" << WideToUtf8(clean.fileManagerAppPath) << "\n";
+    }
     return true;
 }
 
