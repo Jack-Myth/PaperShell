@@ -19,7 +19,8 @@ public:
     bool EndDraw();
 
     ID2D1DeviceContext* GetContext() const { return d2dContext_.Get(); }
-    ID2D1BitmapBrush* GetPaperGrain() const { return paperGrain_.Get(); }
+    ID2D1BitmapBrush* GetPaperGrain() const;
+    bool IsInitialized() const { return d2dContext_ != nullptr && swapChain_ != nullptr; }
 
     UINT PixelWidth() const { return pixelWidth_; }
     UINT PixelHeight() const { return pixelHeight_; }
@@ -37,7 +38,7 @@ private:
     float dpi_ = 96.0f;
 
     ComPtr<ID2D1DeviceContext> d2dContext_;
-    ComPtr<ID2D1BitmapBrush> paperGrain_;
+    mutable ComPtr<ID2D1BitmapBrush> paperGrain_;
     ComPtr<IDXGISwapChain1> swapChain_;
     ComPtr<ID2D1Bitmap1> targetBitmap_;
     ComPtr<IDCompositionTarget> dcompTarget_;

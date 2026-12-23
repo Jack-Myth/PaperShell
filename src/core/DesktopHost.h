@@ -72,7 +72,11 @@ private:
     ComPtr<ID2D1SolidColorBrush> solidBrush_;
     ComPtr<ID2D1Bitmap> wallpaperBitmap_;
     ComPtr<IDWriteTextFormat> fontLabel_;
-    std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap>> iconBitmaps_;
+    struct CachedDesktopBitmap {
+        const IconPixels* sourcePtr = nullptr;
+        ComPtr<ID2D1Bitmap> bitmap;
+    };
+    std::unordered_map<std::wstring, CachedDesktopBitmap> iconBitmaps_;
 
     DesktopIconModel model_;
 

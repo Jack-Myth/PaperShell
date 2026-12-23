@@ -4,6 +4,7 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace PaperShell {
@@ -155,11 +156,59 @@ void IconConverter::TrimJumboCornerPadding(IconPixels& pixels) {
     }
 }
 
+void IconConverter::DownscalePixels(IWICImagingFactory* wic, IconPixels& pixels, uint32_t maxDim) {
+    if (!pixels.IsValid() || maxDim == 0) return;
+    if (pixels.width <= maxDim && pixels.height <= maxDim) return;
+
+    double scale = std::min(static_cast<double>(maxDim) / pixels.width, static_cast<double>(maxDim) / pixels.height);
+    uint32_t dstW = std::max(1u, static_cast<uint32_t>(std::lround(pixels.width * scale)));
+    uint32_t dstH = std::max(1u, static_cast<uint32_t>(std::lround(pixels.height * scale)));
+    if (dstW >= pixels.width && dstH >= pixels.height) return;
+
+    if (wic) {
+        ComPtr<IWICBitmap> srcBmp;
+        if (SUCCEEDED(wic->CreateBitmapFromMemory(
+                pixels.width, pixels.height, GUID_WICPixelFormat32bppPBGRA,
+                pixels.width * 4, static_cast<UINT>(pixels.bgra.size()), pixels.bgra.data(), &srcBmp))) {
+            ComPtr<IWICBitmapScaler> scaler;
+            if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+                SUCCEEDED(scaler->Initialize(srcBmp.Get(), dstW, dstH, WICBitmapInterpolationModeFant))) {
+                std::vector<uint8_t> scaled(static_cast<size_t>(dstW) * dstH * 4);
+                if (SUCCEEDED(scaler->CopyPixels(nullptr, dstW * 4, static_cast<UINT>(scaled.size()), scaled.data()))) {
+                    pixels.width = dstW;
+                    pixels.height = dstH;
+                    pixels.bgra = std::move(scaled);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Lightweight bilinear fallback if WIC is unavailable
+    std::vector<uint8_t> scaled(static_cast<size_t>(dstW) * dstH * 4);
+    const float sx = static_cast<float>(pixels.width) / dstW;
+    const float sy = static_cast<float>(pixels.height) / dstH;
+    for (uint32_t y = 0; y < dstH; ++y) {
+        uint32_t srcY = std::min(pixels.height - 1, static_cast<uint32_t>(y * sy));
+        for (uint32_t x = 0; x < dstW; ++x) {
+            uint32_t srcX = std::min(pixels.width - 1, static_cast<uint32_t>(x * sx));
+            std::memcpy(
+                &scaled[(static_cast<size_t>(y) * dstW + x) * 4],
+                &pixels.bgra[(static_cast<size_t>(srcY) * pixels.width + srcX) * 4],
+                4
+            );
+        }
+    }
+    pixels.width = dstW;
+    pixels.height = dstH;
+    pixels.bgra = std::move(scaled);
+}
+
 bool IconConverter::LoadHighResFileIcon(IWICImagingFactory* wic, const std::wstring& path, int targetSize, IconPixels& outPixels) {
     if (path.empty()) return false;
     int req = std::clamp(targetSize, 32, 256);
 
-    // 1. Best path: IShellItemImageFactory retrieves native 256x256 PNG icon frames for
+    // 1. Best path: IShellItemImageFactory retrieves native PNG icon frames for
     //    modern Win32 EXEs, .lnk shortcuts, folders, and WindowsApps execution aliases (e.g. wt.exe).
     ComPtr<IShellItemImageFactory> imgFactory;
     if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&imgFactory)))) {
@@ -170,6 +219,7 @@ bool IconConverter::LoadHighResFileIcon(IWICImagingFactory* wic, const std::wstr
             DeleteObject(hBmp);
             if (ok && outPixels.IsValid()) {
                 TrimJumboCornerPadding(outPixels);
+                DownscalePixels(wic, outPixels, static_cast<uint32_t>(req));
                 return true;
             }
         }
@@ -183,7 +233,10 @@ bool IconConverter::LoadHighResFileIcon(IWICImagingFactory* wic, const std::wstr
         if (extracted != 0 && extracted != 0xFFFFFFFF && hIcon) {
             bool ok = HIconToPixels(wic, hIcon, outPixels);
             DestroyIcon(hIcon);
-            if (ok && outPixels.IsValid()) return true;
+            if (ok && outPixels.IsValid()) {
+                DownscalePixels(wic, outPixels, static_cast<uint32_t>(req));
+                return true;
+            }
         }
     }
 
@@ -193,6 +246,9 @@ bool IconConverter::LoadHighResFileIcon(IWICImagingFactory* wic, const std::wstr
         if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
             bool ok = HIconToPixels(wic, sfi.hIcon, outPixels);
             DestroyIcon(sfi.hIcon);
+            if (ok && outPixels.IsValid()) {
+                DownscalePixels(wic, outPixels, static_cast<uint32_t>(req));
+            }
             return ok;
         }
     }
@@ -221,6 +277,84 @@ bool IconConverter::HIconToD2DBitmap(IWICImagingFactory* wic, ID2D1DeviceContext
     IconPixels px;
     if (!HIconToPixels(wic, hIcon, px)) return false;
     return PixelsToD2DBitmap(ctx, px, outBitmap);
+}
+
+namespace {
+
+bool DecodeAndScaleImageToConverter(
+    IWICImagingFactory* wic,
+    const std::wstring& path,
+    UINT maxW,
+    UINT maxH,
+    ComPtr<IWICFormatConverter>& outConverter
+) {
+    if (!wic || path.empty()) return false;
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return false;
+
+    UINT origW = 0, origH = 0;
+    if (FAILED(frame->GetSize(&origW, &origH)) || origW == 0 || origH == 0) return false;
+
+    ComPtr<IWICBitmapSource> source = frame;
+    if (maxW > 0 && maxH > 0 && (origW > maxW || origH > maxH)) {
+        double scale = std::min(static_cast<double>(maxW) / origW, static_cast<double>(maxH) / origH);
+        UINT dstW = std::max(1u, static_cast<UINT>(std::lround(origW * scale)));
+        UINT dstH = std::max(1u, static_cast<UINT>(std::lround(origH * scale)));
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+            SUCCEEDED(scaler->Initialize(frame.Get(), dstW, dstH, WICBitmapInterpolationModeHighQualityCubic))) {
+            source = scaler;
+        }
+    }
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic->CreateFormatConverter(&converter))) return false;
+    if (FAILED(converter->Initialize(
+            source.Get(),
+            GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0f,
+            WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+    outConverter = std::move(converter);
+    return true;
+}
+
+} // namespace
+
+bool IconConverter::LoadScaledBitmapFromFile(
+    IWICImagingFactory* wic,
+    ID2D1RenderTarget* rt,
+    const std::wstring& path,
+    UINT maxW,
+    UINT maxH,
+    ComPtr<ID2D1Bitmap>& outBitmap
+) {
+    if (!rt) return false;
+    ComPtr<IWICFormatConverter> converter;
+    if (!DecodeAndScaleImageToConverter(wic, path, maxW, maxH, converter)) return false;
+    return SUCCEEDED(rt->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &outBitmap));
+}
+
+bool IconConverter::LoadScaledBitmap1FromFile(
+    IWICImagingFactory* wic,
+    ID2D1DeviceContext* ctx,
+    const std::wstring& path,
+    UINT maxW,
+    UINT maxH,
+    ComPtr<ID2D1Bitmap1>& outBitmap
+) {
+    if (!ctx) return false;
+    ComPtr<IWICFormatConverter> converter;
+    if (!DecodeAndScaleImageToConverter(wic, path, maxW, maxH, converter)) return false;
+    return SUCCEEDED(ctx->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &outBitmap));
 }
 
 } // namespace PaperShell

@@ -19,7 +19,6 @@ namespace {
 
 constexpr wchar_t kDockClass[] = L"PaperShellDock";
 constexpr wchar_t kDockMenuHostClass[] = L"PaperShellDockMenuHost";
-constexpr UINT_PTR kTimerAnim = 10;
 constexpr UINT_PTR kTimerHideDelay = 11;
 constexpr UINT_PTR kTimerPreviewShow = 12;
 constexpr UINT_PTR kTimerPreviewHide = 13;
@@ -144,7 +143,7 @@ std::wstring GetDockPinsPath() {
 
 bool LoadFileIconPixels(IWICImagingFactory* wic, const std::wstring& path, IconPixels& out) {
     if (path.empty()) return false;
-    return IconConverter::LoadHighResFileIcon(wic, path, 256, out);
+    return IconConverter::LoadHighResFileIcon(wic, path, 128, out);
 }
 
 std::wstring ExpandEnv(const wchar_t* raw) {
@@ -215,6 +214,7 @@ bool DockWindow::Initialize(
     if (!surface_.Initialize(*d2d_, hwnd_, 400, 10, static_cast<float>(dpi))) {
         return false;
     }
+    surface_.GetContext()->CreateSolidColorBrush(PaperTheme::InkPrimary, &solidBrush_);
     float texStrength = static_cast<float>(settings_.textureStrengthPct) / 100.0f;
     d2d_->GetTextures().CreateTintedPaperBrush(surface_.GetContext(), PaperTheme::PaperCard, realPaperBrush_, texStrength);
 
@@ -256,8 +256,9 @@ bool DockWindow::Initialize(
 }
 
 void DockWindow::Shutdown() {
+    animActive_ = false;
+    animating_ = false;
     if (hwnd_) {
-        KillTimer(hwnd_, kTimerAnim);
         KillTimer(hwnd_, kTimerHideDelay);
         KillTimer(hwnd_, kTimerPreviewShow);
         KillTimer(hwnd_, kTimerPreviewHide);
@@ -272,6 +273,11 @@ void DockWindow::Shutdown() {
     pinnedDefs_.clear();
     unpinnedOrder_.clear();
     prevVisualRelX_.clear();
+    iconBitmapCache_.clear();
+    cachedTooltipLayout_.Reset();
+    cachedTooltipText_.clear();
+    cachedTooltipWidth_ = 0.0f;
+    solidBrush_.Reset();
     realPaperBrush_.Reset();
     fontTooltip_.Reset();
     fontFallbackGlyph_.Reset();
@@ -412,8 +418,8 @@ void DockWindow::PinAppToDockAt(
     }
     if (!def.icon.IsValid() && tracker_ && sourceHwnd) {
         for (const auto& w : tracker_->GetWindows()) {
-            if (w.hwnd == sourceHwnd && w.icon.IsValid()) {
-                def.icon = w.icon;
+            if (w.hwnd == sourceHwnd && w.icon && w.icon->IsValid()) {
+                def.icon = *w.icon;
                 break;
             }
         }
@@ -532,7 +538,12 @@ void DockWindow::RefreshItems() {
 
         entry.appKey = MakeAppKey(entry.launchTarget, entry.aumid, entry.title, nullptr);
         if (def.icon.IsValid()) {
-            IconConverter::PixelsToD2DBitmap(surface_.GetContext(), def.icon, entry.bitmap);
+            auto cit = iconBitmapCache_.find(entry.appKey);
+            if (cit != iconBitmapCache_.end() && cit->second) {
+                entry.bitmap = cit->second;
+            } else if (IconConverter::PixelsToD2DBitmap(surface_.GetContext(), def.icon, entry.bitmap)) {
+                iconBitmapCache_[entry.appKey] = entry.bitmap;
+            }
         }
         items_.push_back(std::move(entry));
         ++pinnedCount_;
@@ -545,25 +556,83 @@ void DockWindow::RefreshItems() {
     std::vector<std::wstring> seenUnpinnedKeys;
     std::unordered_set<std::wstring> seenUnpinnedSet;
 
+    auto resolveCachedBitmap = [&](const std::wstring& key, const IconPixels* px, ComPtr<ID2D1Bitmap1>& outBmp) {
+        auto cit = iconBitmapCache_.find(key);
+        if (cit != iconBitmapCache_.end() && cit->second) {
+            outBmp = cit->second;
+            return;
+        }
+        if (px && px->IsValid() && IconConverter::PixelsToD2DBitmap(surface_.GetContext(), *px, outBmp)) {
+            iconBitmapCache_[key] = outBmp;
+        }
+    };
+
     if (tracker_) {
-        for (const auto& win : tracker_->GetWindows()) {
+        const auto& allWindows = tracker_->GetWindows();
+
+        // Pass 1: Build a map from window AppUserModelID -> canonical exe key whenever any window
+        // in that AUMID group specifies a RelaunchCommand exe (e.g., steamwebhelper.exe -> steam.exe).
+        // This guarantees steam.exe (which may not set a window-level AUMID) and steamwebhelper.exe
+        // (which sets AUMID + RelaunchCommand=steam.exe) always collapse into the exact same Dock icon!
+        std::unordered_map<std::wstring, std::wstring> aumidToCanonicalExeKey;
+        for (const auto& win : allWindows) {
+            if (!win.appUserModelId.empty() && !win.relaunchExePath.empty()) {
+                std::wstring canon = CanonicalExeKey(win.relaunchExePath);
+                if (!canon.empty()) {
+                    aumidToCanonicalExeKey[ToLowerStr(win.appUserModelId)] = L"exe:" + canon;
+                }
+            }
+        }
+
+        for (const auto& win : allWindows) {
             const bool isUwp = IsUwpFrameHost(win.exePath);
-            std::wstring wAumid;
-            std::wstring wFriendlyName;
-            IconPixels uwpCatalogIcon;
-            if (isUwp && catalog_ && catalog_->IsReady() && !win.title.empty()) {
+            const std::wstring effectiveExe = !win.relaunchExePath.empty()
+                ? win.relaunchExePath
+                : (isUwp ? L"" : win.exePath);
+
+            // Only store launchable UWP/MSIX AUMIDs in launchAumid (never try to AppsFolder-launch a Win32 grouping AUMID)
+            std::wstring launchAumid;
+            std::wstring wFriendlyName = win.relaunchDisplayName;
+            const IconPixels* uwpCatalogIcon = nullptr;
+            if (win.isPackagedAumid && !win.appUserModelId.empty()) {
+                launchAumid = win.appUserModelId;
+            }
+            if (isUwp && launchAumid.empty() && catalog_ && catalog_->IsReady() && !win.title.empty()) {
                 if (auto app = catalog_->FindByHint(win.title)) {
-                    wAumid = app->aumid.empty() ? app->id : app->aumid;
-                    wFriendlyName = app->name;
+                    launchAumid = app->aumid.empty() ? app->id : app->aumid;
+                    if (wFriendlyName.empty()) wFriendlyName = app->name;
                     if (app->icon.IsValid()) {
-                        uwpCatalogIcon = app->icon;
+                        uwpCatalogIcon = &app->icon;
                     }
                 }
             }
-            std::wstring wKey = MakeAppKey(win.exePath, wAumid, win.title, win.hwnd);
+
+            // Compute canonical grouping key honoring RelaunchCommand + AppUserModelID
+            std::wstring wKey;
+            if (!win.relaunchExePath.empty()) {
+                std::wstring canon = CanonicalExeKey(win.relaunchExePath);
+                if (!canon.empty()) wKey = L"exe:" + canon;
+            }
+            if (wKey.empty() && !win.appUserModelId.empty()) {
+                std::wstring aumidLow = ToLowerStr(win.appUserModelId);
+                auto mit = aumidToCanonicalExeKey.find(aumidLow);
+                if (mit != aumidToCanonicalExeKey.end()) {
+                    wKey = mit->second;
+                } else {
+                    wKey = L"aumid:" + aumidLow;
+                }
+            }
+            if (wKey.empty()) {
+                wKey = MakeAppKey(effectiveExe, launchAumid, win.title, win.hwnd);
+            }
+
+            const IconPixels* winPx = (win.icon && win.icon->IsValid()) ? win.icon.get() : nullptr;
 
             // Check if this running window belongs to an already-pinned icon on the left
-            int pIdx = FindPinnedIndex(win.exePath, wAumid, wKey);
+            int pIdx = FindPinnedIndex(effectiveExe, launchAumid, wKey);
+            if (pIdx < 0 && !win.appUserModelId.empty()) {
+                pIdx = FindPinnedIndex(effectiveExe, win.appUserModelId, L"aumid:" + ToLowerStr(win.appUserModelId));
+            }
             if (pIdx >= 0 && static_cast<size_t>(pIdx) < pinnedCount_) {
                 auto& pe = items_[static_cast<size_t>(pIdx)];
                 pe.windows.push_back(win.hwnd);
@@ -576,10 +645,8 @@ void DockWindow::RefreshItems() {
                 if (win.isFlashing) pe.isFlashing = true;
                 // Fallback icon if pinned item didn't have one yet
                 if (!pe.bitmap) {
-                    const IconPixels& bestPx = uwpCatalogIcon.IsValid() ? uwpCatalogIcon : win.icon;
-                    if (bestPx.IsValid()) {
-                        IconConverter::PixelsToD2DBitmap(surface_.GetContext(), bestPx, pe.bitmap);
-                    }
+                    const IconPixels* bestPx = uwpCatalogIcon ? uwpCatalogIcon : winPx;
+                    resolveCachedBitmap(pe.appKey, bestPx, pe.bitmap);
                 }
                 continue;
             }
@@ -590,19 +657,17 @@ void DockWindow::RefreshItems() {
                 DockEntry entry;
                 entry.isPinned = false;
                 entry.appKey = wKey;
-                entry.launchTarget = isUwp ? L"" : win.exePath;
-                entry.aumid = wAumid;
+                entry.launchTarget = effectiveExe;
+                entry.aumid = launchAumid;
                 entry.title = !wFriendlyName.empty() ? wFriendlyName : win.title;
                 entry.primaryHwnd = win.hwnd;
                 entry.isActive = win.isActive;
                 entry.isFlashing = win.isFlashing;
                 entry.windows.push_back(win.hwnd);
-                const IconPixels& bestPx = (uwpCatalogIcon.IsValid() && (!win.icon.IsValid() || uwpCatalogIcon.width >= win.icon.width))
+                const IconPixels* bestPx = (uwpCatalogIcon && (!winPx || uwpCatalogIcon->width >= winPx->width))
                     ? uwpCatalogIcon
-                    : win.icon;
-                if (bestPx.IsValid()) {
-                    IconConverter::PixelsToD2DBitmap(surface_.GetContext(), bestPx, entry.bitmap);
-                }
+                    : winPx;
+                resolveCachedBitmap(wKey, bestPx, entry.bitmap);
                 unpinnedBuckets.emplace(wKey, std::move(entry));
                 if (seenUnpinnedSet.insert(wKey).second) {
                     seenUnpinnedKeys.push_back(wKey);
@@ -610,16 +675,22 @@ void DockWindow::RefreshItems() {
             } else {
                 auto& ue = it->second;
                 ue.windows.push_back(win.hwnd);
+                if (!win.relaunchExePath.empty()) {
+                    ue.launchTarget = win.relaunchExePath;
+                } else if (ue.launchTarget.empty() && !effectiveExe.empty()) {
+                    ue.launchTarget = effectiveExe;
+                }
+                if (ue.title.empty() && !wFriendlyName.empty()) {
+                    ue.title = wFriendlyName;
+                }
                 if (win.isActive) {
                     ue.isActive = true;
                     ue.primaryHwnd = win.hwnd;
                 }
                 if (win.isFlashing) ue.isFlashing = true;
                 if (!ue.bitmap) {
-                    const IconPixels& bestPx = uwpCatalogIcon.IsValid() ? uwpCatalogIcon : win.icon;
-                    if (bestPx.IsValid()) {
-                        IconConverter::PixelsToD2DBitmap(surface_.GetContext(), bestPx, ue.bitmap);
-                    }
+                    const IconPixels* bestPx = uwpCatalogIcon ? uwpCatalogIcon : winPx;
+                    resolveCachedBitmap(wKey, bestPx, ue.bitmap);
                 }
             }
         }
@@ -710,7 +781,7 @@ void DockWindow::RefreshItems() {
         item.hasVisualPos = true;
     }
 
-    // Prune stale keys from prevVisualRelX_ so the cache never grows unbounded
+    // Prune stale keys from prevVisualRelX_ and iconBitmapCache_ so caches never grow unbounded
     std::unordered_set<std::wstring> activeKeys;
     activeKeys.reserve(items_.size());
     for (const auto& it : items_) activeKeys.insert(it.appKey);
@@ -721,9 +792,16 @@ void DockWindow::RefreshItems() {
             ++it;
         }
     }
+    for (auto it = iconBitmapCache_.begin(); it != iconBitmapCache_.end(); ) {
+        if (activeKeys.find(it->first) == activeKeys.end()) {
+            it = iconBitmapCache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     if (needSlideAnim) {
-        SetTimer(hwnd_, kTimerAnim, 10, nullptr);
+        RequestAnimFrame();
     }
 
     Render();
@@ -977,6 +1055,13 @@ void DockWindow::UpdateWindowGeometry() {
     surface_.Resize(static_cast<UINT>(winPxW), static_cast<UINT>(winPxH), dpi);
 }
 
+void DockWindow::RequestAnimFrame() {
+    if (!animActive_) {
+        animActive_ = true;
+        lastAnimStepMs_ = D2DContext::NowMs();
+    }
+}
+
 void DockWindow::BeginReveal() {
     if (!hwnd_) return;
     KillTimer(hwnd_, kTimerHideDelay);
@@ -998,7 +1083,7 @@ void DockWindow::BeginReveal() {
     animStartMs_ = D2DContext::NowMs();
     animDurationMs_ = 200.0f;
     animating_ = true;
-    SetTimer(hwnd_, kTimerAnim, 10, nullptr);
+    RequestAnimFrame();
 }
 
 void DockWindow::BeginHide() {
@@ -1011,14 +1096,18 @@ void DockWindow::BeginHide() {
     animStartMs_ = D2DContext::NowMs();
     animDurationMs_ = 165.0f;
     animating_ = true;
-    SetTimer(hwnd_, kTimerAnim, 10, nullptr);
+    RequestAnimFrame();
 }
 
-void DockWindow::StepAnimation() {
+void DockWindow::StepAnimationFrame(double nowMs) {
+    if (!animActive_) return;
+    double dtSec = std::clamp((nowMs - lastAnimStepMs_) / 1000.0, 0.001, 0.050);
+    lastAnimStepMs_ = nowMs;
+
     bool needMore = false;
 
     if (animating_) {
-        double elapsed = D2DContext::NowMs() - animStartMs_;
+        double elapsed = nowMs - animStartMs_;
         float t = Clamp01(static_cast<float>(elapsed / animDurationMs_));
         float eased = (revealTarget_ > revealStart_) ? EaseOutQuint(t) : EaseInCubic(t);
         revealProgress_ = Lerp(revealStart_, revealTarget_, eased);
@@ -1036,12 +1125,15 @@ void DockWindow::StepAnimation() {
         }
     }
 
-    // Smooth per-icon hover lift & horizontal glide interpolation
+    // Frame-rate-independent exponential smoothing (identical feel across 60Hz..240Hz)
+    const float hoverAlpha = 1.0f - std::exp(-21.4f * static_cast<float>(dtSec));
+    const float slideAlpha = 1.0f - std::exp(-17.3f * static_cast<float>(dtSec));
+
     for (size_t i = 0; i < items_.size(); ++i) {
         float hoverTarget = (!dragging_ && static_cast<int>(i) == hoveredIndex_) ? 1.0f : 0.0f;
         float hDiff = hoverTarget - items_[i].hoverAnim;
-        if (std::fabs(hDiff) > 0.01f) {
-            items_[i].hoverAnim += hDiff * 0.30f;
+        if (std::fabs(hDiff) > 0.008f) {
+            items_[i].hoverAnim += hDiff * hoverAlpha;
             needMore = true;
         } else {
             items_[i].hoverAnim = hoverTarget;
@@ -1054,8 +1146,8 @@ void DockWindow::StepAnimation() {
                 items_[i].hasVisualPos = true;
             } else {
                 float xDiff = xTarget - items_[i].visualCenterRelX;
-                if (std::fabs(xDiff) > 0.35f) {
-                    items_[i].visualCenterRelX += xDiff * 0.25f;
+                if (std::fabs(xDiff) > 0.25f) {
+                    items_[i].visualCenterRelX += xDiff * slideAlpha;
                     needMore = true;
                 } else {
                     items_[i].visualCenterRelX = xTarget;
@@ -1067,7 +1159,7 @@ void DockWindow::StepAnimation() {
     Render();
 
     if (!needMore) {
-        KillTimer(hwnd_, kTimerAnim);
+        animActive_ = false;
     }
 }
 
@@ -1272,8 +1364,7 @@ void DockWindow::CommitDrag() {
         pendingRefreshAfterDrag_ = false;
         RefreshItems();
     } else {
-        SetTimer(hwnd_, kTimerAnim, 10, nullptr);
-        Render();
+        RequestAnimFrame();
     }
 }
 
@@ -1290,8 +1381,7 @@ void DockWindow::CancelDrag() {
         pendingRefreshAfterDrag_ = false;
         RefreshItems();
     } else {
-        SetTimer(hwnd_, kTimerAnim, 10, nullptr);
-        Render();
+        RequestAnimFrame();
     }
 }
 
@@ -1389,23 +1479,22 @@ int DockWindow::HitTestItem(float dipX, float dipY) const {
 
 void DockWindow::Render() {
     ID2D1DeviceContext* ctx = surface_.BeginDraw();
-    if (!ctx) return;
+    if (!ctx || !solidBrush_) return;
 
     if (!expandedWindow_ || revealProgress_ <= 0.005f) {
         // Keep a 1/255 alpha hit-test surface across the thin trigger strip so DWM always delivers WM_MOUSEMOVE
         float w = surface_.DipWidth();
         float h = surface_.DipHeight();
-        ComPtr<ID2D1SolidColorBrush> hitBrush;
-        ctx->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f / 255.0f), &hitBrush);
-        ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, w, h), hitBrush.Get());
+        solidBrush_->SetOpacity(1.0f);
+        solidBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f / 255.0f));
+        ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, w, h), solidBrush_.Get());
 
         // Subtle tactile paper-edge grab cue centered at the very bottom edge
-        ComPtr<ID2D1SolidColorBrush> cueBrush;
-        ctx->CreateSolidColorBrush(HexColor(0x94A3B8, 0.45f), &cueBrush);
+        solidBrush_->SetColor(HexColor(0x94A3B8, 0.45f));
         float cueW = 48.0f;
         ctx->FillRoundedRectangle(
             D2D1::RoundedRect(D2D1::RectF((w - cueW) * 0.5f, h - 3.0f, (w + cueW) * 0.5f, h - 0.5f), 1.25f, 1.25f),
-            cueBrush.Get()
+            solidBrush_.Get()
         );
         surface_.EndDraw();
         return;
@@ -1417,22 +1506,22 @@ void DockWindow::Render() {
     float stride = iconSize + 14.0f;
     float dockRadius = std::clamp(iconSize * 0.28f, PaperTheme::DockRadius, 22.0f);
 
-    // 1. Soft physical cardstock shadow
-    D2DContext::DrawSoftPaperShadow(ctx, card, dockRadius, 12.0f, revealProgress_);
+    // 1. Soft physical cardstock shadow (zero-allocation using cached solidBrush_)
+    D2DContext::DrawFastPaperShadow(ctx, solidBrush_.Get(), card, dockRadius, 12.0f, revealProgress_);
 
     // 2. Elevated 100% opaque real cotton cardstock pill with precision cut edge
     D2D1_ROUNDED_RECT dockRRect = D2D1::RoundedRect(card, dockRadius, dockRadius);
     if (realPaperBrush_) {
         ctx->FillRoundedRectangle(dockRRect, realPaperBrush_.Get());
-        ComPtr<ID2D1SolidColorBrush> edgeB;
-        ctx->CreateSolidColorBrush(PaperTheme::EdgeInnerLight, &edgeB);
+        solidBrush_->SetOpacity(1.0f);
+        solidBrush_->SetColor(PaperTheme::EdgeInnerLight);
         D2D1_ROUNDED_RECT inner{ D2D1::RectF(card.left + 1, card.top + 1, card.right - 1, card.bottom - 1), dockRadius - 1, dockRadius - 1 };
-        ctx->DrawRoundedRectangle(inner, edgeB.Get(), 1.0f);
-        edgeB->SetColor(PaperTheme::EdgeHairline);
+        ctx->DrawRoundedRectangle(inner, solidBrush_.Get(), 1.0f);
+        solidBrush_->SetColor(PaperTheme::EdgeHairline);
         D2D1_ROUNDED_RECT outer{ D2D1::RectF(card.left + 0.5f, card.top + 0.5f, card.right - 0.5f, card.bottom - 0.5f), dockRadius, dockRadius };
-        ctx->DrawRoundedRectangle(outer, edgeB.Get(), 1.0f);
+        ctx->DrawRoundedRectangle(outer, solidBrush_.Get(), 1.0f);
     } else {
-        D2DContext::FillPaperSurface(ctx, dockRRect, PaperTheme::PaperCard, surface_.GetPaperGrain(), 0.21f, true);
+        D2DContext::FillPaperSurface(ctx, solidBrush_.Get(), dockRRect, PaperTheme::PaperCard, surface_.GetPaperGrain(), 0.21f, true);
     }
 
     // 3. Divider between pinned apps (left) and unpinned running apps (right)
@@ -1441,20 +1530,20 @@ void DockWindow::Render() {
         float totalItemsW = static_cast<float>(items_.size()) * stride + kDividerWidthDip;
         float startX = (card.left + card.right - totalItemsW) * 0.5f;
         float divX = startX + static_cast<float>(visualDividerAfter) * stride + kDividerWidthDip * 0.5f;
-        ComPtr<ID2D1SolidColorBrush> divBrush;
-        ctx->CreateSolidColorBrush(PaperTheme::DividerLine, &divBrush);
-        ctx->DrawLine(D2D1::Point2F(divX, card.top + 14.0f), D2D1::Point2F(divX, card.bottom - 14.0f), divBrush.Get(), 1.0f);
+        solidBrush_->SetOpacity(1.0f);
+        solidBrush_->SetColor(PaperTheme::DividerLine);
+        ctx->DrawLine(D2D1::Point2F(divX, card.top + 14.0f), D2D1::Point2F(divX, card.bottom - 14.0f), solidBrush_.Get(), 1.0f);
     }
 
     // 3b. Visual drop slot highlight when dragging an unpinned app into the left pinned zone
     if (dragging_ && dragWillPin_ && dragTargetSlot_ >= 0) {
         D2D1_RECT_F dropRc = GetSlotRect(static_cast<size_t>(dragTargetSlot_), items_.size(), visualDividerAfter);
         D2D1_RECT_F slotBox = D2D1::RectF(dropRc.left + 3.0f, dropRc.top + 2.0f, dropRc.right - 3.0f, dropRc.bottom - 4.0f);
-        ComPtr<ID2D1SolidColorBrush> fillB;
-        ctx->CreateSolidColorBrush(PaperTheme::AccentPenSoft, &fillB);
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(slotBox, 10.0f, 10.0f), fillB.Get());
-        fillB->SetColor(HexColor(0x2557D6, 0.55f));
-        ctx->DrawRoundedRectangle(D2D1::RoundedRect(slotBox, 10.0f, 10.0f), fillB.Get(), 1.25f);
+        solidBrush_->SetOpacity(1.0f);
+        solidBrush_->SetColor(PaperTheme::AccentPenSoft);
+        ctx->FillRoundedRectangle(D2D1::RoundedRect(slotBox, 10.0f, 10.0f), solidBrush_.Get());
+        solidBrush_->SetColor(HexColor(0x2557D6, 0.55f));
+        ctx->DrawRoundedRectangle(D2D1::RoundedRect(slotBox, 10.0f, 10.0f), solidBrush_.Get(), 1.25f);
     }
 
     // Helper to draw a single Dock icon at a given horizontal center X
@@ -1471,13 +1560,13 @@ void DockWindow::Render() {
             D2D1_COLOR_F pillCol = isDragged ? PaperTheme::PaperActivePill
                                              : (item.isActive ? PaperTheme::PaperActivePill : PaperTheme::PaperHoverPill);
             pillCol.a = isDragged ? 0.92f : (item.isActive ? 0.85f : (0.9f * item.hoverAnim));
-            ComPtr<ID2D1SolidColorBrush> pb;
-            ctx->CreateSolidColorBrush(pillCol, &pb);
             D2D1_RECT_F bgRc = D2D1::RectF(ir.left + 2.0f, ir.top + 1.0f - lift * 0.4f, ir.right - 2.0f, ir.bottom - 3.0f - lift * 0.4f);
             if (isDragged) {
-                D2DContext::DrawSoftPaperShadow(ctx, bgRc, 10.0f, 8.0f, 0.85f);
+                D2DContext::DrawFastPaperShadow(ctx, solidBrush_.Get(), bgRc, 10.0f, 8.0f, 0.85f);
             }
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(bgRc, 10.0f, 10.0f), pb.Get());
+            solidBrush_->SetOpacity(1.0f);
+            solidBrush_->SetColor(pillCol);
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(bgRc, 10.0f, 10.0f), solidBrush_.Get());
         }
 
         float cy = (ir.top + ir.bottom) * 0.5f - 2.0f - lift;
@@ -1486,15 +1575,14 @@ void DockWindow::Render() {
 
         if (item.bitmap) {
             float alpha = (!item.windows.empty() && item.isMinimized) ? 0.68f : 1.0f;
-            ctx->DrawBitmap(item.bitmap.Get(), iconRc, alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            ctx->DrawBitmap(item.bitmap.Get(), iconRc, alpha, D2D1_INTERPOLATION_MODE_LINEAR);
         } else {
-            ComPtr<ID2D1SolidColorBrush> tileBrush;
-            ComPtr<ID2D1SolidColorBrush> textBrush;
-            ctx->CreateSolidColorBrush(PaperTheme::TileAccentFor(item.title), &tileBrush);
-            ctx->CreateSolidColorBrush(PaperTheme::PaperCard, &textBrush);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(iconRc, 9.0f, 9.0f), tileBrush.Get());
+            solidBrush_->SetOpacity(1.0f);
+            solidBrush_->SetColor(PaperTheme::TileAccentFor(item.title));
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(iconRc, 9.0f, 9.0f), solidBrush_.Get());
             if (!item.title.empty() && fontFallbackGlyph_) {
-                ctx->DrawTextW(item.title.c_str(), 1, fontFallbackGlyph_.Get(), iconRc, textBrush.Get());
+                solidBrush_->SetColor(PaperTheme::PaperCard);
+                ctx->DrawTextW(item.title.c_str(), 1, fontFallbackGlyph_.Get(), iconRc, solidBrush_.Get());
             }
         }
 
@@ -1503,26 +1591,26 @@ void DockWindow::Render() {
             D2D1_COLOR_F indCol = item.isActive ? PaperTheme::AccentPen
                                                 : (item.isFlashing ? HexColor(0xD97706) : PaperTheme::InkMuted);
             float indY = card.bottom - 5.5f;
-            ComPtr<ID2D1SolidColorBrush> indBrush;
-            ctx->CreateSolidColorBrush(indCol, &indBrush);
+            solidBrush_->SetOpacity(1.0f);
+            solidBrush_->SetColor(indCol);
 
             if (item.windows.size() == 1) {
                 float indW = item.isActive ? 14.0f : 5.0f;
                 ctx->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(cx - indW * 0.5f, indY - 1.5f, cx + indW * 0.5f, indY + 1.5f), 1.5f, 1.5f),
-                    indBrush.Get()
+                    solidBrush_.Get()
                 );
             } else {
                 // Multi-window cue: primary pill + flanking secondary dot(s)
                 float mainW = item.isActive ? 12.0f : 6.0f;
                 ctx->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(cx - mainW * 0.5f - 2.5f, indY - 1.5f, cx + mainW * 0.5f - 2.5f, indY + 1.5f), 1.5f, 1.5f),
-                    indBrush.Get()
+                    solidBrush_.Get()
                 );
                 float dotX = cx + mainW * 0.5f + 1.5f;
                 ctx->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(dotX - 1.75f, indY - 1.5f, dotX + 1.75f, indY + 1.5f), 1.5f, 1.5f),
-                    indBrush.Get()
+                    solidBrush_.Get()
                 );
             }
         }
@@ -1541,33 +1629,41 @@ void DockWindow::Render() {
         drawDockItem(static_cast<size_t>(dragOriginIndex_), dragCurrentCenterX_, true);
     }
 
-    // 5. Floating Paper Label Tooltip (or drag-to-pin cue badge!)
+    // 5. Floating Paper Label Tooltip (cached TextLayout -> zero per-frame allocations during hover animation!)
     auto drawFloatingPill = [&](const std::wstring& label, float cx, float alpha, bool accent) {
         if (!fontTooltip_ || label.empty()) return;
-        ComPtr<IDWriteTextLayout> layout;
-        if (SUCCEEDED(d2d_->GetDWriteFactory()->CreateTextLayout(
-                label.c_str(), static_cast<UINT32>(label.size()), fontTooltip_.Get(), 260.0f, 24.0f, &layout))) {
-            DWRITE_TEXT_METRICS tm{};
-            layout->GetMetrics(&tm);
-            float tipW = std::clamp(tm.width + 22.0f, 52.0f, 260.0f);
+        if (!cachedTooltipLayout_ || cachedTooltipText_ != label) {
+            cachedTooltipLayout_.Reset();
+            cachedTooltipText_ = label;
+            cachedTooltipWidth_ = 52.0f;
+            if (SUCCEEDED(d2d_->GetDWriteFactory()->CreateTextLayout(
+                    label.c_str(), static_cast<UINT32>(label.size()), fontTooltip_.Get(), 260.0f, 24.0f, &cachedTooltipLayout_))) {
+                DWRITE_TEXT_METRICS tm{};
+                cachedTooltipLayout_->GetMetrics(&tm);
+                cachedTooltipWidth_ = std::clamp(tm.width + 22.0f, 52.0f, 260.0f);
+            }
+        }
+        if (cachedTooltipLayout_) {
+            float tipW = cachedTooltipWidth_;
             float tipH = 26.0f;
             float left = std::clamp(cx - tipW * 0.5f, 8.0f, surface_.DipWidth() - tipW - 8.0f);
             float top = card.top - tipH - 8.0f;
             D2D1_RECT_F tipRc = D2D1::RectF(left, top, left + tipW, top + tipH);
 
-            D2DContext::DrawSoftPaperShadow(ctx, tipRc, 7.0f, 5.0f, alpha);
+            D2DContext::DrawFastPaperShadow(ctx, solidBrush_.Get(), tipRc, 7.0f, 5.0f, alpha);
             D2DContext::FillPaperSurface(
                 ctx,
+                solidBrush_.Get(),
                 D2D1::RoundedRect(tipRc, 7.0f, 7.0f),
                 accent ? PaperTheme::PaperActivePill : PaperTheme::PaperCard,
-                surface_.GetPaperGrain(),
+                realPaperBrush_ ? nullptr : surface_.GetPaperGrain(),
                 0.15f,
                 true
             );
 
-            ComPtr<ID2D1SolidColorBrush> inkBrush;
-            ctx->CreateSolidColorBrush(accent ? PaperTheme::AccentPen : PaperTheme::InkPrimary, &inkBrush);
-            ctx->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), fontTooltip_.Get(), tipRc, inkBrush.Get());
+            solidBrush_->SetOpacity(1.0f);
+            solidBrush_->SetColor(accent ? PaperTheme::AccentPen : PaperTheme::InkPrimary);
+            ctx->DrawTextLayout(D2D1::Point2F(tipRc.left + (tipW - 260.0f) * 0.5f, tipRc.top + (tipH - 24.0f) * 0.5f), cachedTooltipLayout_.Get(), solidBrush_.Get());
         }
     };
 
@@ -1969,7 +2065,7 @@ LRESULT DockWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
                 HidePreview();
                 KillTimer(hwnd_, kTimerHideDelay);
-                SetTimer(hwnd_, kTimerAnim, 10, nullptr);
+                RequestAnimFrame();
             }
         }
 
@@ -1979,8 +2075,7 @@ LRESULT DockWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float maxX = card.right - kDockPaddingX;
             dragCurrentCenterX_ = std::clamp(dx - dragGrabOffsetX_, minX, std::max(minX, maxX));
             UpdateDragTarget(dragCurrentCenterX_);
-            SetTimer(hwnd_, kTimerAnim, 10, nullptr);
-            Render();
+            RequestAnimFrame();
             return 0;
         }
 
@@ -1997,7 +2092,7 @@ LRESULT DockWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         int hit = HitTestItem(dx, dy);
         if (hit != hoveredIndex_) {
             hoveredIndex_ = hit;
-            SetTimer(hwnd_, kTimerAnim, 10, nullptr);
+            RequestAnimFrame();
 
             if (hit >= 0) {
                 KillTimer(hwnd_, kTimerPreviewHide);
@@ -2036,7 +2131,7 @@ LRESULT DockWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (dragging_) return 0;
         if (hoveredIndex_ != -1) {
             hoveredIndex_ = -1;
-            SetTimer(hwnd_, kTimerAnim, 10, nullptr);
+            RequestAnimFrame();
         }
         KillTimer(hwnd_, kTimerPreviewShow);
         pendingPreviewIndex_ = -1;
@@ -2049,9 +2144,7 @@ LRESULT DockWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_TIMER:
-        if (wParam == kTimerAnim) {
-            StepAnimation();
-        } else if (wParam == kTimerOverlapCheck) {
+        if (wParam == kTimerOverlapCheck) {
             KillTimer(hwnd_, kTimerOverlapCheck);
             EvaluateSmartHide();
         } else if (wParam == kTimerPreviewShow) {

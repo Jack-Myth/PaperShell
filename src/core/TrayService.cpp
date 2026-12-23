@@ -240,6 +240,8 @@ void TrayService::Shutdown() {
         sysPagerHwnd_ = nullptr;
     }
     icons_.clear();
+    pinnedKeys_.clear();
+    overflowKeys_.clear();
 
     // Note: ShellApp restores Explorer's Shell_TrayWnd visibility & Z-order and broadcasts TaskbarCreated
     (void)wasHosting;
@@ -328,15 +330,18 @@ void TrayService::EnsureIconMetadata(TrayIconEntry& entry) {
         }
     }
 
-    // Fallback icon from owner executable if Shell_NotifyIcon icon was unavailable
-    if (!entry.icon.IsValid() && wic_) {
+    // Fallback icon from owner executable if Shell_NotifyIcon icon was unavailable (attempted once per icon)
+    if (!entry.icon.IsValid() && !entry.fallbackIconAttempted && wic_) {
+        entry.fallbackIconAttempted = true;
         if (procPath.empty() && entry.ownerHwnd && IsWindow(entry.ownerHwnd)) {
             procPath = QueryOwnerProcessPath(entry.ownerHwnd);
         }
         if (!procPath.empty()) {
             SHFILEINFOW sfi{};
             if (SHGetFileInfoW(procPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON) && sfi.hIcon) {
-                IconConverter::HIconToPixels(wic_, sfi.hIcon, entry.icon);
+                if (IconConverter::HIconToPixels(wic_, sfi.hIcon, entry.icon)) {
+                    ++entry.iconVersion;
+                }
                 DestroyIcon(sfi.hIcon);
             }
         }
@@ -382,6 +387,30 @@ bool TrayService::IsShownOnTopBar(size_t index, int maxAutoVisible) const {
     return false;
 }
 
+std::vector<size_t> TrayService::GetTopBarVisibleIndices(int maxAutoVisible) const {
+    std::vector<size_t> out;
+    out.reserve(icons_.size());
+    int autoCount = 0;
+    for (size_t i = 0; i < icons_.size(); ++i) {
+        const auto& e = icons_[i];
+        if (e.hidden) continue;
+        if (!e.stableKey.empty()) {
+            if (pinnedKeys_.count(e.stableKey) > 0) {
+                out.push_back(i);
+                continue;
+            }
+            if (overflowKeys_.count(e.stableKey) > 0) {
+                continue;
+            }
+        }
+        if (autoCount < maxAutoVisible) {
+            out.push_back(i);
+        }
+        ++autoCount;
+    }
+    return out;
+}
+
 void TrayService::SetPinnedToTopBar(const std::wstring& stableKey, bool pinned) {
     if (stableKey.empty()) return;
     if (pinned) {
@@ -406,9 +435,8 @@ void TrayService::SendMouseEvent(size_t index, UINT mouseMsg, POINT screenPt) {
     const auto& entry = icons_[index];
     if (!entry.ownerHwnd || !IsWindow(entry.ownerHwnd) || entry.callbackMessage == 0) return;
 
-    EnsureTopmostZOrder();
-
     if (mouseMsg != WM_MOUSEMOVE) {
+        EnsureTopmostZOrder();
         DWORD ownerPid = 0;
         GetWindowThreadProcessId(entry.ownerHwnd, &ownerPid);
         if (ownerPid != 0) {
@@ -549,7 +577,9 @@ LRESULT TrayService::HandleCopyData(const COPYDATASTRUCT* cds) {
             if (nid.uFlags & NIF_ICON) {
                 HICON hIcon = Handle32ToHicon(nid.hIcon);
                 if (hIcon && wic_) {
-                    IconConverter::HIconToPixels(wic_, hIcon, e.icon);
+                    if (IconConverter::HIconToPixels(wic_, hIcon, e.icon)) {
+                        ++e.iconVersion;
+                    }
                 }
             }
             EnsureIconMetadata(e);

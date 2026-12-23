@@ -116,6 +116,9 @@ void DesktopIconModel::Shutdown() {
     }
     items_.clear();
     iconCache_.clear();
+    cachedThisPcIcon_.reset();
+    cachedThisPcPath_.clear();
+    cachedRecycleBinIcon_.reset();
 }
 
 void DesktopIconModel::WatcherThreadProc(HWND notifyHwnd, UINT notifyMsg) {
@@ -150,7 +153,9 @@ void DesktopIconModel::WatcherThreadProc(HWND notifyHwnd, UINT notifyMsg) {
             if (notifyHwnd && IsWindow(notifyHwnd)) {
                 PostMessageW(notifyHwnd, notifyMsg, 0, 0);
             }
-            FindNextChangeNotification(handles[idx]);
+            if (!FindNextChangeNotification(handles[idx])) {
+                break;
+            }
         }
     }
 
@@ -214,12 +219,13 @@ void DesktopIconModel::LoadVirtualItemIcon(VirtualDesktopKind kind, IconPixels& 
         ComPtr<IShellItemImageFactory> imgFactory;
         if (SUCCEEDED(SHCreateItemFromParsingName(parsingName, nullptr, IID_PPV_ARGS(&imgFactory)))) {
             HBITMAP hBmp = nullptr;
-            SIZE sz{ 128, 128 };
+            SIZE sz{ 96, 96 };
             if (SUCCEEDED(imgFactory->GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hBmp)) && hBmp) {
                 bool ok = IconConverter::HBitmapToPixels(hBmp, outPixels);
                 DeleteObject(hBmp);
                 if (ok && outPixels.IsValid()) {
                     IconConverter::TrimJumboCornerPadding(outPixels);
+                    IconConverter::DownscalePixels(wic_, outPixels, 96);
                     return;
                 }
             }
@@ -237,15 +243,26 @@ void DesktopIconModel::LoadVirtualItemIcon(VirtualDesktopKind kind, IconPixels& 
 }
 
 void DesktopIconModel::SetDesktopOptions(const std::wstring& fileManagerPath, bool showThisPC, bool showRecycleBin) {
+    if (fileManagerAppPath_ != fileManagerPath) {
+        cachedThisPcIcon_.reset();
+        cachedThisPcPath_.clear();
+    }
     fileManagerAppPath_ = fileManagerPath;
     showThisPC_ = showThisPC;
     showRecycleBin_ = showRecycleBin;
 }
 
 void DesktopIconModel::RefreshRecycleBinIcon() {
+    auto px = std::make_shared<IconPixels>();
+    LoadVirtualItemIcon(VirtualDesktopKind::RecycleBin, *px);
+    if (px->IsValid()) {
+        cachedRecycleBinIcon_ = std::move(px);
+    } else {
+        cachedRecycleBinIcon_.reset();
+    }
     for (auto& it : items_) {
         if (it.virtualKind == VirtualDesktopKind::RecycleBin) {
-            LoadVirtualItemIcon(VirtualDesktopKind::RecycleBin, it.icon);
+            it.icon = cachedRecycleBinIcon_;
             break;
         }
     }
@@ -278,11 +295,13 @@ void DesktopIconModel::ScanDirectory(const std::wstring& dir, bool isCommon, std
         if (cit != iconCache_.end() &&
             cit->second.writeTime.dwLowDateTime == fd.ftLastWriteTime.dwLowDateTime &&
             cit->second.writeTime.dwHighDateTime == fd.ftLastWriteTime.dwHighDateTime &&
-            cit->second.pixels.IsValid()) {
+            cit->second.pixels && cit->second.pixels->IsValid()) {
             item.icon = cit->second.pixels;
         } else {
-            if (IconConverter::LoadHighResFileIcon(wic_, fullPath, 128, item.icon) && item.icon.IsValid()) {
-                iconCache_[item.key] = CachedIcon{ fd.ftLastWriteTime, item.icon };
+            auto px = std::make_shared<IconPixels>();
+            if (IconConverter::LoadHighResFileIcon(wic_, fullPath, 96, *px) && px->IsValid()) {
+                item.icon = px;
+                iconCache_[item.key] = CachedIcon{ fd.ftLastWriteTime, std::move(px) };
             }
         }
 
@@ -340,20 +359,33 @@ void DesktopIconModel::Refresh(int maxRows) {
 
         bool useCustomFileMgr = !fileManagerAppPath_.empty() &&
                                 GetFileAttributesW(fileManagerAppPath_.c_str()) != INVALID_FILE_ATTRIBUTES;
+        std::wstring expectedPath = useCustomFileMgr ? fileManagerAppPath_ : std::wstring();
+        if (!cachedThisPcIcon_ || cachedThisPcPath_ != expectedPath) {
+            auto px = std::make_shared<IconPixels>();
+            if (useCustomFileMgr) {
+                if (!IconConverter::LoadHighResFileIcon(wic_, fileManagerAppPath_, 96, *px) || !px->IsValid()) {
+                    LoadVirtualItemIcon(VirtualDesktopKind::ThisPC, *px);
+                }
+            } else {
+                LoadVirtualItemIcon(VirtualDesktopKind::ThisPC, *px);
+            }
+            if (px->IsValid()) {
+                cachedThisPcIcon_ = std::move(px);
+                cachedThisPcPath_ = expectedPath;
+            }
+        }
+
         if (useCustomFileMgr) {
             thisPc.fullPath = fileManagerAppPath_;
             thisPc.isDirectory = (GetFileAttributesW(fileManagerAppPath_.c_str()) & FILE_ATTRIBUTE_DIRECTORY) != 0;
             size_t slash = fileManagerAppPath_.find_last_of(L"\\/");
             std::wstring base = (slash != std::wstring::npos) ? fileManagerAppPath_.substr(slash + 1) : fileManagerAppPath_;
             thisPc.displayName = thisPc.isDirectory ? base : StripExtension(base);
-            if (!IconConverter::LoadHighResFileIcon(wic_, fileManagerAppPath_, 128, thisPc.icon) || !thisPc.icon.IsValid()) {
-                LoadVirtualItemIcon(VirtualDesktopKind::ThisPC, thisPc.icon);
-            }
         } else {
             thisPc.displayName = L"此电脑";
             thisPc.isDirectory = true;
-            LoadVirtualItemIcon(VirtualDesktopKind::ThisPC, thisPc.icon);
         }
+        thisPc.icon = cachedThisPcIcon_;
         fresh.push_back(std::move(thisPc));
     }
 
@@ -363,7 +395,14 @@ void DesktopIconModel::Refresh(int maxRows) {
         bin.displayName = L"回收站";
         bin.virtualKind = VirtualDesktopKind::RecycleBin;
         bin.isDirectory = true;
-        LoadVirtualItemIcon(VirtualDesktopKind::RecycleBin, bin.icon);
+        if (!cachedRecycleBinIcon_) {
+            auto px = std::make_shared<IconPixels>();
+            LoadVirtualItemIcon(VirtualDesktopKind::RecycleBin, *px);
+            if (px->IsValid()) {
+                cachedRecycleBinIcon_ = std::move(px);
+            }
+        }
+        bin.icon = cachedRecycleBinIcon_;
         fresh.push_back(std::move(bin));
     }
 
@@ -419,6 +458,19 @@ void DesktopIconModel::Refresh(int maxRows) {
     }
 
     items_ = std::move(fresh);
+
+    // Prune deleted desktop files from iconCache_ so RAM never leaks over time
+    std::unordered_set<std::wstring> activeKeys;
+    activeKeys.reserve(items_.size());
+    for (const auto& it : items_) activeKeys.insert(it.key);
+    for (auto it = iconCache_.begin(); it != iconCache_.end(); ) {
+        if (activeKeys.find(it->first) == activeKeys.end()) {
+            it = iconCache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     if (layoutDirty) {
         SaveLayout();
     }

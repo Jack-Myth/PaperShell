@@ -114,6 +114,14 @@ void HotCornerManager::PollCorners() {
     POINT cur{};
     if (!GetCursorPos(&cur)) return;
 
+    // Fast path: if cursor didn't move and no corner is actively dwelling, skip all monitor/fullscreen queries
+    static POINT sLastCursor{ -99999, -99999 };
+    const bool anyDwelling = corners_[0].dwelling || corners_[1].dwelling;
+    if (!anyDwelling && cur.x == sLastCursor.x && cur.y == sLastCursor.y) {
+        return;
+    }
+    sLastCursor = cur;
+
     POINT origin{ 0, 0 };
     HMONITOR mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
@@ -124,15 +132,19 @@ void HotCornerManager::PollCorners() {
     float scale = dpi / 96.0f;
     float triggerPx = std::max(5.0f, kTriggerRadiusDip * scale);
     float rearmPx = std::max(18.0f, kRearmLeaveRadiusDip * scale);
-
-    bool blockedByFs = (settings_.dockAvoidFullscreen && appBar_ && appBar_->IsFullscreenAppActive());
-    ULONGLONG now = GetTickCount64();
-    ULONGLONG delayMs = static_cast<ULONGLONG>(std::max(0, settings_.hotCornerDelayMs));
+    float triggerSq = triggerPx * triggerPx;
+    float rearmSq = rearmPx * rearmPx;
 
     const POINT cornerOrigins[2] = {
         POINT{ mi.rcMonitor.left, mi.rcMonitor.top },
         POINT{ mi.rcMonitor.right - 1, mi.rcMonitor.top }
     };
+
+    // Only query IsFullscreenAppActive() lazily when cursor is actually inside a hot corner!
+    bool fsChecked = false;
+    bool blockedByFs = false;
+    ULONGLONG now = 0;
+    ULONGLONG delayMs = static_cast<ULONGLONG>(std::max(0, settings_.hotCornerDelayMs));
 
     for (int i = 0; i < 2; ++i) {
         auto& cs = corners_[i];
@@ -148,19 +160,23 @@ void HotCornerManager::PollCorners() {
         float distSq = dx * dx + dy * dy;
 
         if (!cs.armed) {
-            if (distSq > rearmPx * rearmPx) {
+            if (distSq > rearmSq) {
                 cs.armed = true;
                 cs.dwelling = false;
             }
             continue;
         }
 
-        if (blockedByFs) {
-            cs.dwelling = false;
-            continue;
-        }
-
-        if (distSq <= triggerPx * triggerPx) {
+        if (distSq <= triggerSq) {
+            if (!fsChecked) {
+                fsChecked = true;
+                blockedByFs = (settings_.dockAvoidFullscreen && appBar_ && appBar_->IsFullscreenAppActive());
+            }
+            if (blockedByFs) {
+                cs.dwelling = false;
+                continue;
+            }
+            if (now == 0) now = GetTickCount64();
             if (!cs.dwelling) {
                 cs.dwelling = true;
                 cs.dwellStartMs = now;

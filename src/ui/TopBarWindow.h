@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace PaperShell {
@@ -123,6 +124,8 @@ private:
 
     struct VisibleTrayItem {
         size_t serviceIndex = 0;
+        std::wstring stableKey;
+        uint64_t iconVersion = 0;
         std::wstring tooltip;
         ComPtr<ID2D1Bitmap1> bitmap;
     };

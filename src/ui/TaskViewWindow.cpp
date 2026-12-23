@@ -12,7 +12,6 @@ namespace PaperShell {
 namespace {
 
 constexpr wchar_t kTaskViewClass[] = L"PaperShellTaskView";
-constexpr UINT_PTR kAnimTimerId = 41;
 constexpr float kOpenAnimMs = 180.0f;
 constexpr float kCloseAnimMs = 125.0f;
 constexpr float kAnimMinScale = 0.94f;
@@ -82,9 +81,6 @@ bool TaskViewWindow::Initialize(HINSTANCE hInst, const D2DContext& d2d, WindowTr
 }
 
 void TaskViewWindow::Shutdown() {
-    if (hwnd_) {
-        KillTimer(hwnd_, kAnimTimerId);
-    }
     UnregisterAllThumbnails();
     cards_.clear();
     wallpaperBitmap_.Reset();
@@ -132,7 +128,7 @@ bool TaskViewWindow::EnsureRenderTarget() {
     D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
         hwnd_,
         D2D1::SizeU(pxW, pxH),
-        D2D1_PRESENT_OPTIONS_NONE
+        D2D1_PRESENT_OPTIONS_IMMEDIATELY
     );
 
     if (FAILED(d2d_->GetD2DFactory()->CreateHwndRenderTarget(props, hwndProps, &rt_))) {
@@ -156,27 +152,10 @@ void TaskViewWindow::LoadWallpaper() {
     auto* wic = d2d_->GetWICFactory();
     if (!wic) return;
 
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder))) {
-        return;
-    }
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame))) return;
-
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(wic->CreateFormatConverter(&converter))) return;
-
-    if (FAILED(converter->Initialize(
-            frame.Get(),
-            GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            nullptr,
-            0.0f,
-            WICBitmapPaletteTypeCustom))) {
-        return;
-    }
-
-    rt_->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &wallpaperBitmap_);
+    D2D1_SIZE_U pxSz = rt_->GetPixelSize();
+    UINT maxW = std::max(1u, pxSz.width);
+    UINT maxH = std::max(1u, pxSz.height);
+    IconConverter::LoadScaledBitmapFromFile(wic, rt_.Get(), path, maxW, maxH, wallpaperBitmap_);
 }
 
 void TaskViewWindow::UnregisterAllThumbnails() {
@@ -264,9 +243,6 @@ void TaskViewWindow::FinishClose() {
     hoveredCard_ = -1;
     hoveredClose_ = false;
 
-    if (hwnd_) {
-        KillTimer(hwnd_, kAnimTimerId);
-    }
     UnregisterAllThumbnails();
     cards_.clear();
 
@@ -274,6 +250,12 @@ void TaskViewWindow::FinishClose() {
         SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
         ShowWindow(hwnd_, SW_HIDE);
     }
+
+    // Release full-screen render target and wallpaper bitmap while hidden to save VRAM
+    wallpaperBitmap_.Reset();
+    wallpaperLoaded_ = false;
+    solidBrush_.Reset();
+    rt_.Reset();
 
     if (onVisibilityChanged) {
         onVisibilityChanged(false);
@@ -294,19 +276,16 @@ void TaskViewWindow::StartAnimation(bool opening) {
     animMode_ = opening ? AnimMode::Opening : AnimMode::Closing;
     animFrom_ = animProgress_;
     animTo_ = opening ? 1.0f : 0.0f;
-    animStartMs_ = GetTickCount64();
+    animStartMs_ = D2DContext::NowMs();
     float fullDur = opening ? kOpenAnimMs : kCloseAnimMs;
     float dist = std::fabs(animTo_ - animFrom_);
     animDurationMs_ = std::max(45.0f, fullDur * std::clamp(dist, 0.2f, 1.0f));
-
-    SetTimer(hwnd_, kAnimTimerId, 15, nullptr);
-    StepAnimation();
 }
 
-void TaskViewWindow::StepAnimation() {
+void TaskViewWindow::StepAnimationFrame(double nowMs) {
     if (!visible_ || animMode_ == AnimMode::Idle) return;
 
-    float elapsed = static_cast<float>(GetTickCount64() - animStartMs_);
+    float elapsed = static_cast<float>(nowMs - animStartMs_);
     float t = std::clamp(elapsed / animDurationMs_, 0.0f, 1.0f);
     // Ease-out cubic for snappy, tactile paper settle
     float inv = 1.0f - t;
@@ -320,11 +299,9 @@ void TaskViewWindow::StepAnimation() {
 
     UpdateThumbnailRects();
     Render();
+    if (hwnd_) ValidateRect(hwnd_, nullptr);
 
     if (t >= 1.0f) {
-        if (hwnd_) {
-            KillTimer(hwnd_, kAnimTimerId);
-        }
         bool wasClosing = (animMode_ == AnimMode::Closing);
         animMode_ = AnimMode::Idle;
         if (wasClosing) {
@@ -385,17 +362,18 @@ void TaskViewWindow::RebuildCardsFromTracker() {
         if (!w.hwnd || !IsWindow(w.hwnd)) continue;
         CardState cs;
         cs.win = std::move(w);
-        if (rt_ && cs.win.icon.IsValid()) {
+        if (rt_ && cs.win.icon && cs.win.icon->IsValid()) {
             D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
             );
             rt_->CreateBitmap(
-                D2D1::SizeU(cs.win.icon.width, cs.win.icon.height),
-                cs.win.icon.bgra.data(),
-                cs.win.icon.width * 4,
+                D2D1::SizeU(cs.win.icon->width, cs.win.icon->height),
+                cs.win.icon->bgra.data(),
+                cs.win.icon->width * 4,
                 bp,
                 &cs.iconBitmap
             );
+            cs.win.icon.reset();
         }
         cards_.push_back(std::move(cs));
     }
@@ -849,13 +827,6 @@ LRESULT TaskViewWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_ERASEBKGND:
         return 1;
-
-    case WM_TIMER:
-        if (wParam == kAnimTimerId) {
-            StepAnimation();
-            return 0;
-        }
-        break;
 
     case WM_ACTIVATE:
         if (LOWORD(wParam) == WA_INACTIVE && visible_ && animMode_ != AnimMode::Closing) {

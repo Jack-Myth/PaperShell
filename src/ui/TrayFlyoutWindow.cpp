@@ -379,6 +379,7 @@ void TrayFlyoutWindow::Hide() {
     visible_ = false;
     mode_ = Mode::None;
     managePins_ = false;
+    drawerItems_.clear();
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
 }
 
@@ -439,6 +440,10 @@ void TrayFlyoutWindow::SetVolumeFromDipX(float dipX) {
     float trackW = std::max(1.0f, tr.right - tr.left);
     float ratio = std::clamp((dipX - tr.left) / trackW, 0.0f, 1.0f);
     int pct = static_cast<int>(std::lround(ratio * 100.0f));
+    const auto& cur = sysStatus_->GetStatus();
+    if (pct == cur.volumePct && !(pct > 0 && cur.muted)) {
+        return;
+    }
     sysStatus_->SetVolumePct(pct);
     if (onVolumeChanged) onVolumeChanged();
     Render();

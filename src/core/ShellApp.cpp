@@ -43,14 +43,14 @@ bool IsExplorerRunning() {
     return IsProcessRunningByName(L"explorer.exe");
 }
 
-void LaunchSystemHelperIfNotRunning(const wchar_t* exeName, const wchar_t* system32RelPath) {
-    if (IsProcessRunningByName(exeName)) return;
+bool LaunchSystemHelperIfNotRunning(const wchar_t* exeName, const wchar_t* system32RelPath) {
+    if (IsProcessRunningByName(exeName)) return true;
 
     wchar_t sysDir[MAX_PATH]{};
-    if (GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir)) == 0) return;
+    if (GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir)) == 0) return false;
 
     std::wstring fullPath = std::wstring(sysDir) + L"\\" + system32RelPath;
-    if (GetFileAttributesW(fullPath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    if (GetFileAttributesW(fullPath.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -71,7 +71,9 @@ void LaunchSystemHelperIfNotRunning(const wchar_t* exeName, const wchar_t* syste
             &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        return true;
     }
+    return false;
 }
 
 void EnsureMinimizedWindowsHidden() {
@@ -394,6 +396,9 @@ bool ShellApp::Initialize(HINSTANCE hInst, RunMode requestedMode) {
         return false;
     }
 
+    // Initialize In-Memory Win+V Clipboard History Popup
+    clipboardHistory_.Initialize(hInst_, d2d_, settings_);
+
     // Initialize Top-Left / Top-Right Hot Corners AFTER TopBar so they sit above TopBar in Z-order
     hotCorners_.Initialize(hInst_, appBar_, settings_);
     hotCorners_.onTrigger = [this](HotCornerAction action) {
@@ -587,13 +592,56 @@ void ShellApp::LaunchStartupAppsOnce(bool includeRegistryRun) {
     RunStartupFolder(FOLDERID_CommonStartup, HKEY_LOCAL_MACHINE);
 }
 
+bool ShellApp::HasActiveAnimation() const {
+    return dock_.IsAnimating() || startScreen_.IsAnimating() || taskView_.IsAnimating();
+}
+
 int ShellApp::RunMessageLoop() {
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    for (;;) {
+        // When no animation is active, block in GetMessageW for 0% idle CPU usage
+        if (!HasActiveAnimation()) {
+            BOOL ret = GetMessageW(&msg, nullptr, 0, 0);
+            if (ret <= 0) {
+                return (ret == 0) ? static_cast<int>(msg.wParam) : 0;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
+
+        // Drain all pending input/window messages before stepping the next VSync frame
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                return static_cast<int>(msg.wParam);
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (!HasActiveAnimation()) {
+            continue;
+        }
+
+        const double nowMs = D2DContext::NowMs();
+        if (dock_.IsAnimating()) {
+            dock_.StepAnimationFrame(nowMs);
+        }
+        if (startScreen_.IsAnimating()) {
+            startScreen_.StepAnimationFrame(nowMs);
+        }
+        if (taskView_.IsAnimating()) {
+            taskView_.StepAnimationFrame(nowMs);
+        }
+
+        // Single DwmFlush() per frame locks all active animations to native monitor VSync
+        // (60 / 120 / 144 / 165 / 240 Hz) without double-VSync stalling across windows.
+        if (HasActiveAnimation()) {
+            if (FAILED(DwmFlush())) {
+                Sleep(8);
+            }
+        }
     }
-    return static_cast<int>(msg.wParam);
 }
 
 void ShellApp::ApplyAllSettings(const ShellSettings& updated, bool rebuildTextures) {
@@ -605,6 +653,7 @@ void ShellApp::ApplyAllSettings(const ShellSettings& updated, bool rebuildTextur
     dock_.ApplySettings(settings_, rebuildTextures);
     hotCorners_.ApplySettings(settings_);
     taskView_.ApplySettings(settings_, rebuildTextures);
+    clipboardHistory_.ApplySettings(settings_, rebuildTextures);
     startScreen_.ApplySettings(settings_, rebuildTextures);
 }
 
@@ -663,6 +712,7 @@ void ShellApp::Shutdown() {
     hotkeyManager_.Shutdown();
     appCatalog_.Shutdown();
     hotCorners_.Shutdown();
+    clipboardHistory_.Shutdown();
     taskView_.Shutdown();
     noteEditor_.Shutdown();
     settingsWindow_.Shutdown();
@@ -723,13 +773,12 @@ LRESULT ShellApp::HandleControlMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(controlHwnd_, kTimerHardStartup);
             // Retry ShellAppRuntime/ctfmon if logon was still settling, re-assert ARW_HIDE & tray Z-order
             LaunchSystemHelperIfNotRunning(L"ctfmon.exe", L"ctfmon.exe");
-            LaunchSystemHelperIfNotRunning(L"ShellAppRuntime.exe", L"ShellAppRuntime.exe");
+            bool shellAppRuntimeRunning = LaunchSystemHelperIfNotRunning(L"ShellAppRuntime.exe", L"ShellAppRuntime.exe");
             EnsureMinimizedWindowsHidden();
             trayService_.RequestRebroadcast();
             // ShellAppRuntime.exe dispatches HKLM/HKCU\Run, but NOT the Startup folders (User/Common).
             // Always dispatch Startup folders once per logon session, and only fall back to Registry Run
             // when ShellAppRuntime.exe is unavailable.
-            bool shellAppRuntimeRunning = IsProcessRunningByName(L"ShellAppRuntime.exe");
             LaunchStartupAppsOnce(!shellAppRuntimeRunning);
             return 0;
         }
@@ -742,9 +791,16 @@ LRESULT ShellApp::HandleControlMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_PAPERSHELL_TOGGLE_TASKVIEW:
+        clipboardHistory_.Close();
         startScreen_.Close();
         dock_.ForceHide();
         taskView_.Toggle();
+        return 0;
+
+    case WM_PAPERSHELL_TOGGLE_CLIPBOARD:
+        startScreen_.Close();
+        taskView_.Close();
+        clipboardHistory_.Toggle();
         return 0;
 
     case WM_PAPERSHELL_EMERGENCY_EXIT:

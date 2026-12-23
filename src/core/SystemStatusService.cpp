@@ -99,6 +99,10 @@ bool SystemStatusService::Initialize() {
 }
 
 void SystemStatusService::Shutdown() {
+    if (wlanClient_ && gWlan.closeHandle) {
+        gWlan.closeHandle(wlanClient_, nullptr);
+        wlanClient_ = nullptr;
+    }
     endpointVol_.Reset();
     deviceEnum_.Reset();
     audioDeviceId_.clear();
@@ -150,14 +154,20 @@ void SystemStatusService::RebindDefaultAudioEndpoint() {
     }
 }
 
-bool SystemStatusService::RefreshAudio() {
-    RebindDefaultAudioEndpoint();
+bool SystemStatusService::RefreshAudio(bool checkDeviceSwitch) {
+    if (!endpointVol_ || checkDeviceSwitch) {
+        RebindDefaultAudioEndpoint();
+    }
     if (!endpointVol_) return false;
 
     float scalar = 0.0f;
     BOOL muted = FALSE;
-    endpointVol_->GetMasterVolumeLevelScalar(&scalar);
-    endpointVol_->GetMute(&muted);
+    if (FAILED(endpointVol_->GetMasterVolumeLevelScalar(&scalar)) || FAILED(endpointVol_->GetMute(&muted))) {
+        RebindDefaultAudioEndpoint();
+        if (!endpointVol_) return false;
+        endpointVol_->GetMasterVolumeLevelScalar(&scalar);
+        endpointVol_->GetMute(&muted);
+    }
 
     int pct = std::clamp(static_cast<int>(std::lround(scalar * 100.0f)), 0, 100);
     bool isMuted = (muted != FALSE);
@@ -203,18 +213,30 @@ bool SystemStatusService::RefreshNetwork() {
     bool wifiConnected = false;
 
     if (hasWifiIf && gWlan.EnsureLoaded()) {
-        DWORD negotiated = 0;
-        HANDLE hClient = nullptr;
-        if (gWlan.openHandle(2, nullptr, &negotiated, &hClient) == ERROR_SUCCESS && hClient) {
+        if (!wlanClient_) {
+            DWORD negotiated = 0;
+            gWlan.openHandle(2, nullptr, &negotiated, &wlanClient_);
+        }
+        if (wlanClient_) {
             PWLAN_INTERFACE_INFO_LIST list = nullptr;
-            if (gWlan.enumInterfaces(hClient, nullptr, &list) == ERROR_SUCCESS && list) {
+            DWORD enumRes = gWlan.enumInterfaces(wlanClient_, nullptr, &list);
+            if (enumRes != ERROR_SUCCESS) {
+                // Reopen handle once if WlanSvc restarted
+                gWlan.closeHandle(wlanClient_, nullptr);
+                wlanClient_ = nullptr;
+                DWORD negotiated = 0;
+                if (gWlan.openHandle(2, nullptr, &negotiated, &wlanClient_) == ERROR_SUCCESS && wlanClient_) {
+                    enumRes = gWlan.enumInterfaces(wlanClient_, nullptr, &list);
+                }
+            }
+            if (enumRes == ERROR_SUCCESS && list) {
                 for (DWORD i = 0; i < list->dwNumberOfItems; ++i) {
                     const WLAN_INTERFACE_INFO& info = list->InterfaceInfo[i];
                     if (info.isState == wlan_interface_state_connected) {
                         DWORD dataSize = 0;
                         PWLAN_CONNECTION_ATTRIBUTES attrs = nullptr;
                         WLAN_OPCODE_VALUE_TYPE opType = wlan_opcode_value_type_invalid;
-                        if (gWlan.queryInterface(hClient, &info.InterfaceGuid, wlan_intf_opcode_current_connection, nullptr, &dataSize, reinterpret_cast<PVOID*>(&attrs), &opType) == ERROR_SUCCESS && attrs) {
+                        if (gWlan.queryInterface(wlanClient_, &info.InterfaceGuid, wlan_intf_opcode_current_connection, nullptr, &dataSize, reinterpret_cast<PVOID*>(&attrs), &opType) == ERROR_SUCCESS && attrs) {
                             wifiConnected = true;
                             wifiQual = static_cast<int>(std::clamp<ULONG>(attrs->wlanAssociationAttributes.wlanSignalQuality, 0, 100));
                             wifiSsid = SsidToWide(attrs->wlanAssociationAttributes.dot11Ssid);
@@ -225,7 +247,6 @@ bool SystemStatusService::RefreshNetwork() {
                 }
                 gWlan.freeMemory(list);
             }
-            gWlan.closeHandle(hClient, nullptr);
         }
     }
 
@@ -280,12 +301,12 @@ bool SystemStatusService::RefreshIme() {
             HWND imeWnd = ImmGetDefaultIMEWnd(target);
             if (imeWnd) {
                 DWORD_PTR openStatus = 0;
-                if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, kImcGetOpenStatus, 0, SMTO_ABORTIFHUNG, 40, &openStatus)) {
+                if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, kImcGetOpenStatus, 0, SMTO_ABORTIFHUNG, 20, &openStatus)) {
                     if (openStatus == 0) {
                         chineseMode = false;
                     } else {
                         DWORD_PTR convMode = 0;
-                        if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, kImcGetConversionMode, 0, SMTO_ABORTIFHUNG, 40, &convMode)) {
+                        if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, kImcGetConversionMode, 0, SMTO_ABORTIFHUNG, 20, &convMode)) {
                             chineseMode = ((convMode & IME_CMODE_NATIVE) != 0);
                         }
                     }
@@ -356,7 +377,7 @@ bool SystemStatusService::RefreshBattery() {
 
 bool SystemStatusService::Refresh(bool pollSlowSensors) {
     bool changed = false;
-    changed |= RefreshAudio();
+    changed |= RefreshAudio(pollSlowSensors);
     changed |= RefreshIme();
     if (pollSlowSensors) {
         changed |= RefreshNetwork();
@@ -367,26 +388,30 @@ bool SystemStatusService::Refresh(bool pollSlowSensors) {
 
 void SystemStatusService::SetVolumePct(int pct) {
     pct = std::clamp(pct, 0, 100);
-    RebindDefaultAudioEndpoint();
+    if (!endpointVol_) RebindDefaultAudioEndpoint();
     if (!endpointVol_) return;
 
-    endpointVol_->SetMasterVolumeLevelScalar(static_cast<float>(pct) / 100.0f, nullptr);
+    if (FAILED(endpointVol_->SetMasterVolumeLevelScalar(static_cast<float>(pct) / 100.0f, nullptr))) {
+        RebindDefaultAudioEndpoint();
+        if (!endpointVol_) return;
+        endpointVol_->SetMasterVolumeLevelScalar(static_cast<float>(pct) / 100.0f, nullptr);
+    }
     if (pct > 0 && status_.muted) {
         endpointVol_->SetMute(FALSE, nullptr);
     }
-    RefreshAudio();
+    RefreshAudio(false);
 }
 
 void SystemStatusService::AdjustVolume(int deltaPct) {
-    RefreshAudio();
+    RefreshAudio(false);
     SetVolumePct(status_.volumePct + deltaPct);
 }
 
 void SystemStatusService::ToggleMute() {
-    RebindDefaultAudioEndpoint();
+    if (!endpointVol_) RebindDefaultAudioEndpoint();
     if (!endpointVol_) return;
     endpointVol_->SetMute(status_.muted ? FALSE : TRUE, nullptr);
-    RefreshAudio();
+    RefreshAudio(false);
 }
 
 void SystemStatusService::SwitchInputLanguage() {

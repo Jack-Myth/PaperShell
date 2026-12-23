@@ -127,7 +127,7 @@ bool AppBarManager::IsFullscreenAppActive(HWND excludeHwnd1, HWND excludeHwnd2) 
     GetClassNameW(fg, cls, ARRAYSIZE(cls));
     if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
         wcscmp(cls, L"PaperShellDesktop") == 0 || wcscmp(cls, L"PaperShellStart") == 0 ||
-        wcscmp(cls, L"PaperShellTaskView") == 0) {
+        wcscmp(cls, L"PaperShellTaskView") == 0 || wcscmp(cls, L"PaperShellClipboardHistory") == 0) {
         return false;
     }
 

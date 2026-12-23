@@ -28,6 +28,8 @@ public:
     void Close(bool immediate = false);
     void Toggle();
     bool IsVisible() const { return visible_ && animMode_ != AnimMode::Closing; }
+    bool IsAnimating() const { return visible_ && animMode_ != AnimMode::Idle; }
+    void StepAnimationFrame(double nowMs);
     HWND GetHwnd() const { return hwnd_; }
 
     void ApplySettings(const ShellSettings& settings, bool rebuildTextures);
@@ -60,7 +62,6 @@ private:
     void Render();
 
     void StartAnimation(bool opening);
-    void StepAnimation();
     void FinishClose();
     D2D1_RECT_F ApplyAnimTransform(const D2D1_RECT_F& r) const;
 
@@ -104,7 +105,7 @@ private:
     float animProgress_ = 0.0f;
     float animFrom_ = 0.0f;
     float animTo_ = 0.0f;
-    ULONGLONG animStartMs_ = 0;
+    double animStartMs_ = 0.0;
     float animDurationMs_ = 180.0f;
 
     bool visible_ = false;

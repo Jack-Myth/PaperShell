@@ -24,10 +24,16 @@ struct TrackedWindow {
     DWORD pid = 0;
     std::wstring title;
     std::wstring exePath;
+    std::wstring appUserModelId;      // Window PKEY_AppUserModel_ID or packaged process AUMID
+    bool isPackagedAumid = false;     // True only for MSIX/UWP GetApplicationUserModelId (launchable via AppsFolder)
+    std::wstring relaunchExePath;     // Parsed executable from PKEY_AppUserModel_RelaunchCommand (e.g., steam.exe for steamwebhelper)
+    std::wstring relaunchDisplayName; // Parsed friendly name from PKEY_AppUserModel_RelaunchDisplayNameResource
+    bool propsQueried = false;
     bool isActive = false;
     bool isMinimized = false;
     bool isFlashing = false;
-    IconPixels icon;
+    bool iconAttempted = false;
+    IconPixelsPtr icon;
 };
 
 class WindowTracker {
@@ -82,7 +88,8 @@ private:
     void UpdateForeground(HWND fgHwnd);
     void TouchMru(HWND hwnd);
     void TrySuppressNativeShellWindow(HWND hwnd);
-    bool ExtractWindowIcon(HWND hwnd, const std::wstring& exePath, IconPixels& outPixels);
+    bool ExtractWindowIcon(HWND hwnd, const std::wstring& exePath, IconPixelsPtr& outPixels);
+    static void QueryWindowAppProperties(HWND hwnd, DWORD pid, TrackedWindow& item);
     static std::wstring QueryProcessPath(DWORD pid);
     void NotifyChanged();
 
@@ -92,11 +99,13 @@ private:
     IWICImagingFactory* wic_ = nullptr;
     bool shellHookRegistered_ = false;
     HWINEVENTHOOK eventHook1_ = nullptr;
-    HWINEVENTHOOK eventHook2_ = nullptr;
+    HWINEVENTHOOK eventHookShowHide_ = nullptr;
+    HWINEVENTHOOK eventHookName_ = nullptr;
+    HWINEVENTHOOK eventHookCloak_ = nullptr;
 
     std::vector<TrackedWindow> windows_;
     std::vector<HWND> mruOrder_;
-    std::unordered_map<std::wstring, IconPixels> exeIconCache_;
+    std::unordered_map<std::wstring, IconPixelsPtr> exeIconCache_;
     std::function<void()> onChanged_;
     std::function<void()> onGeometryChanged_;
     bool suppressStartMenu_ = false;

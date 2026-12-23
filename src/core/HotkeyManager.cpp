@@ -23,7 +23,8 @@ void HotkeyManager::Shutdown() {
     winDown_ = false;
     winComboUsed_ = false;
     winTabSwallowed_ = false;
-    winTabUsedThisChord_ = false;
+    winVSwallowed_ = false;
+    winChordMasked_ = false;
     activeWinVk_ = 0;
 }
 
@@ -51,9 +52,13 @@ LRESULT CALLBACK HotkeyManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, L
             }
         }
 
-        // Swallow Tab release belonging to an intercepted Win+Tab so it never leaks to ShellAppRuntime
+        // Swallow Tab / V release belonging to an intercepted Win+Tab / Win+V chord
         if (isKeyUp && kb->vkCode == VK_TAB && instance_->winTabSwallowed_) {
             instance_->winTabSwallowed_ = false;
+            return 1;
+        }
+        if (isKeyUp && kb->vkCode == 'V' && instance_->winVSwallowed_) {
+            instance_->winVSwallowed_ = false;
             return 1;
         }
 
@@ -63,19 +68,20 @@ LRESULT CALLBACK HotkeyManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, L
                 if (!instance_->winDown_) {
                     instance_->winDown_ = true;
                     instance_->winComboUsed_ = false;
-                    instance_->winTabUsedThisChord_ = false;
+                    instance_->winChordMasked_ = false;
                     instance_->activeWinVk_ = kb->vkCode;
                 }
             } else if (isKeyUp && instance_->winDown_) {
                 bool wasSolo = !instance_->winComboUsed_;
-                bool hadWinTab = instance_->winTabUsedThisChord_;
+                bool hadMaskedChord = instance_->winChordMasked_;
                 instance_->winDown_ = false;
                 instance_->winComboUsed_ = false;
                 instance_->winTabSwallowed_ = false;
-                instance_->winTabUsedThisChord_ = false;
+                instance_->winVSwallowed_ = false;
+                instance_->winChordMasked_ = false;
                 instance_->activeWinVk_ = 0;
 
-                if (wasSolo || hadWinTab) {
+                if (wasSolo || hadMaskedChord) {
                     // Send a harmless masked virtual key (0xFF) before releasing Win so Windows
                     // does NOT treat the Win release as a solo Start trigger.
                     INPUT mask[2]{};
@@ -98,12 +104,27 @@ LRESULT CALLBACK HotkeyManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, L
                 // runs without explorer.exe and wedges ShellAppRuntime's native Alt+Tab.
                 if (!instance_->winTabSwallowed_) {
                     instance_->winTabSwallowed_ = true;
-                    instance_->winTabUsedThisChord_ = true;
+                    instance_->winChordMasked_ = true;
                     if (instance_->targetHwnd_) {
                         PostMessageW(instance_->targetHwnd_, WM_PAPERSHELL_TOGGLE_TASKVIEW, 0, 0);
                     }
                 }
                 return 1;
+            }
+            if (kb->vkCode == 'V') {
+                bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (!ctrl && !alt && !shift) {
+                    if (!instance_->winVSwallowed_) {
+                        instance_->winVSwallowed_ = true;
+                        instance_->winChordMasked_ = true;
+                        if (instance_->targetHwnd_) {
+                            PostMessageW(instance_->targetHwnd_, WM_PAPERSHELL_TOGGLE_CLIPBOARD, 0, 0);
+                        }
+                    }
+                    return 1;
+                }
             }
         }
     }

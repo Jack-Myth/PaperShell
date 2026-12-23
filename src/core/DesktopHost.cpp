@@ -246,48 +246,43 @@ void DesktopHost::ReloadWallpaper() {
     auto* wic = d2d_->GetWICFactory();
     if (!wic) return;
 
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder))) {
-        return;
-    }
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame))) return;
-
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(wic->CreateFormatConverter(&converter))) return;
-
-    if (FAILED(converter->Initialize(
-            frame.Get(),
-            GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            nullptr,
-            0.0f,
-            WICBitmapPaletteTypeCustom))) {
-        return;
-    }
-
-    renderTarget_->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &wallpaperBitmap_);
+    D2D1_SIZE_U pxSz = renderTarget_->GetPixelSize();
+    UINT maxW = std::max(1u, pxSz.width);
+    UINT maxH = std::max(1u, pxSz.height);
+    IconConverter::LoadScaledBitmapFromFile(wic, renderTarget_.Get(), path, maxW, maxH, wallpaperBitmap_);
 }
 
 void DesktopHost::RebuildIconBitmaps() {
-    iconBitmaps_.clear();
-    if (!renderTarget_) return;
+    if (!renderTarget_) {
+        iconBitmaps_.clear();
+        return;
+    }
 
     D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
     );
+
+    std::unordered_map<std::wstring, CachedDesktopBitmap> nextBitmaps;
+    nextBitmaps.reserve(model_.Items().size());
+
     for (const auto& it : model_.Items()) {
-        if (!it.icon.IsValid()) continue;
+        if (!it.icon || !it.icon->IsValid()) continue;
+        auto existing = iconBitmaps_.find(it.key);
+        if (existing != iconBitmaps_.end() && existing->second.sourcePtr == it.icon.get() && existing->second.bitmap) {
+            nextBitmaps.emplace(it.key, std::move(existing->second));
+            continue;
+        }
         ComPtr<ID2D1Bitmap> bmp;
         if (SUCCEEDED(renderTarget_->CreateBitmap(
-                D2D1::SizeU(it.icon.width, it.icon.height),
-                it.icon.bgra.data(),
-                it.icon.width * 4,
+                D2D1::SizeU(it.icon->width, it.icon->height),
+                it.icon->bgra.data(),
+                it.icon->width * 4,
                 bp,
                 &bmp))) {
-            iconBitmaps_[it.key] = std::move(bmp);
+            nextBitmaps.emplace(it.key, CachedDesktopBitmap{ it.icon.get(), std::move(bmp) });
         }
     }
+    iconBitmaps_ = std::move(nextBitmaps);
 }
 
 void DesktopHost::RefreshIcons() {
@@ -328,7 +323,7 @@ void DesktopHost::Render() {
     auto gm = ComputeGridMetrics();
     const auto& items = model_.Items();
 
-    auto drawIconCell = [&](const DesktopItem& it, const D2D1_RECT_F& cell, bool hovered, bool ghost) {
+    auto drawIconCell = [&](const DesktopItem& it, const D2D1_RECT_F& cell, bool hovered, bool ghost, bool showLabel = true) {
         if (!ghost && (it.selected || hovered)) {
             D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(cell, 8.0f, 8.0f);
             if (it.selected) {
@@ -350,8 +345,8 @@ void DesktopHost::Render() {
         float alpha = ghost ? 0.65f : (it.isCut ? 0.55f : 1.0f);
 
         auto bit = iconBitmaps_.find(it.key);
-        if (bit != iconBitmaps_.end() && bit->second) {
-            renderTarget_->DrawBitmap(bit->second.Get(), iconRc, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        if (bit != iconBitmaps_.end() && bit->second.bitmap) {
+            renderTarget_->DrawBitmap(bit->second.bitmap.Get(), iconRc, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         } else {
             solidBrush_->SetColor(PaperTheme::TileAccentFor(it.displayName));
             solidBrush_->SetOpacity(alpha);
@@ -359,7 +354,7 @@ void DesktopHost::Render() {
             solidBrush_->SetOpacity(1.0f);
         }
 
-        if (fontLabel_ && !it.displayName.empty()) {
+        if (showLabel && fontLabel_ && !it.displayName.empty()) {
             D2D1_RECT_F textRc = D2D1::RectF(cell.left + 3.0f, iconRc.bottom + 4.0f, cell.right - 3.0f, cell.bottom - 2.0f);
             D2D1_RECT_F shadowRc = D2D1::RectF(textRc.left, textRc.top + 1.0f, textRc.right, textRc.bottom + 1.0f);
 
@@ -374,11 +369,9 @@ void DesktopHost::Render() {
     // Draw resting icons
     for (size_t i = 0; i < items.size(); ++i) {
         if (renameIndex_ == static_cast<int>(i)) {
-            // Still draw selection & icon behind the inline rename edit box
+            // Still draw selection & icon behind the inline rename edit box (zero-copy)
             D2D1_RECT_F cell = GetCellRect(items[i].gridCol, items[i].gridRow, gm);
-            DesktopItem temp = items[i];
-            temp.displayName.clear();
-            drawIconCell(temp, cell, false, false);
+            drawIconCell(items[i], cell, false, false, false);
             continue;
         }
         D2D1_RECT_F cell = GetCellRect(items[i].gridCol, items[i].gridRow, gm);
@@ -428,6 +421,7 @@ void DesktopHost::Render() {
         renderTarget_.Reset();
         ReloadWallpaper();
         RebuildIconBitmaps();
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
 
@@ -847,7 +841,7 @@ LRESULT DesktopHost::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     ScreenToCell(dx, dy, curCol, curRow);
                     dragDeltaCol_ = curCol - dragStartCol_;
                     dragDeltaRow_ = curRow - dragStartRow_;
-                    Render();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
             } else {
@@ -871,7 +865,7 @@ LRESULT DesktopHost::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             it.selected = false;
                         }
                     }
-                    Render();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
             }
@@ -879,7 +873,7 @@ LRESULT DesktopHost::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             int hit = HitTestItem(dx, dy);
             if (hit != hoveredIndex_) {
                 hoveredIndex_ = hit;
-                Render();
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
         }
         return 0;

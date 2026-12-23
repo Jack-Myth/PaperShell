@@ -16,7 +16,6 @@ namespace {
 
 constexpr wchar_t kStartClass[] = L"PaperShellStart";
 constexpr wchar_t kSearchHostClass[] = L"PaperShellSearchHost";
-constexpr UINT_PTR kTimerStartAnim = 20;
 constexpr int kEditCtrlId = 3001;
 constexpr float kHeaderBottomY = 122.0f;
 
@@ -94,20 +93,11 @@ bool StartScreenWindow::Initialize(HINSTANCE hInst, const D2DContext& d2d, AppCa
     );
     if (!hwnd_) return false;
 
-    UINT dpi = GetDpiForWindow(hwnd_);
-    if (!surface_.Initialize(*d2d_, hwnd_, static_cast<UINT>(w), static_cast<UINT>(h), static_cast<float>(dpi))) {
-        return false;
-    }
-
-    surface_.GetContext()->CreateSolidColorBrush(PaperTheme::InkPrimary, &solidBrush_);
-
     D2D1_STROKE_STYLE_PROPERTIES dashProps = D2D1::StrokeStyleProperties(
         D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
         D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_DASH, 0.0f
     );
     d2d_->GetD2DFactory()->CreateStrokeStyle(dashProps, nullptr, 0, &dashedStroke_);
-
-    InitRealPaperAssets();
 
     d2d_->CreateTextFormat(28.0f, DWRITE_FONT_WEIGHT_SEMI_LIGHT, fontTitle_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     d2d_->CreateTextFormat(12.5f, DWRITE_FONT_WEIGHT_NORMAL, fontSubtitle_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -134,14 +124,44 @@ bool StartScreenWindow::Initialize(HINSTANCE hInst, const D2DContext& d2d, AppCa
     setEllipsis(fontStrip_.Get(), true);
 
     CreateSearchOverlay(hInst);
-    RebuildLayout();
     return true;
 }
 
-void StartScreenWindow::Shutdown() {
-    if (hwnd_) {
-        KillTimer(hwnd_, kTimerStartAnim);
+bool StartScreenWindow::EnsureSurfaceReady(int w, int h, UINT dpi) {
+    if (!hwnd_ || !d2d_) return false;
+    if (!surface_.IsInitialized()) {
+        if (!surface_.Initialize(*d2d_, hwnd_, static_cast<UINT>(std::max(1, w)), static_cast<UINT>(std::max(1, h)), static_cast<float>(dpi))) {
+            return false;
+        }
+        surface_.GetContext()->CreateSolidColorBrush(PaperTheme::InkPrimary, &solidBrush_);
+        InitRealPaperAssets();
+    } else {
+        surface_.Resize(static_cast<UINT>(std::max(1, w)), static_cast<UINT>(std::max(1, h)), static_cast<float>(dpi));
+        if (!solidBrush_ && surface_.GetContext()) {
+            surface_.GetContext()->CreateSolidColorBrush(PaperTheme::InkPrimary, &solidBrush_);
+        }
     }
+    return true;
+}
+
+void StartScreenWindow::ReleaseHiddenResources() {
+    cardsSnapshot_.Reset();
+    wallpaperBitmap_.Reset();
+    loadedWallpaperPath_.clear();
+    realCottonCardBrush_.Reset();
+    realCottonHoverBrush_.Reset();
+    realCottonSlotBrush_.Reset();
+    for (auto& b : squareStickyBitmaps_) b.Reset();
+    for (auto& b : wideStickyBitmaps_) b.Reset();
+    iconBitmaps_.clear();
+    customImageBitmaps_.clear();
+    solidBrush_.Reset();
+    surface_.Shutdown();
+}
+
+void StartScreenWindow::Shutdown() {
+    animActive_ = false;
+    animating_ = false;
     if (searchHostHwnd_) {
         DestroyWindow(searchHostHwnd_);
         searchHostHwnd_ = nullptr;
@@ -198,16 +218,34 @@ void StartScreenWindow::InitRealPaperAssets() {
     tex.CreateTintedPaperBrush(ctx, PaperTheme::PaperCardHover, realCottonHoverBrush_, strength * 0.9f);
     tex.CreateTintedPaperBrush(ctx, PaperTheme::PaperSlot, realCottonSlotBrush_, strength);
 
-    for (size_t i = 0; i < PaperTheme::StickyPalette.size(); ++i) {
-        const auto& spec = PaperTheme::StickyPalette[i];
-        tex.CreateTintedStickyBitmap(ctx, false, spec.paperFill, squareStickyBitmaps_[i], strength);
-        tex.CreateTintedStickyBitmap(ctx, true, spec.paperFill, wideStickyBitmaps_[i], strength);
+    // Sticky note textures are created lazily per color in GetOrCreateStickyBitmap()
+    for (auto& b : squareStickyBitmaps_) b.Reset();
+    for (auto& b : wideStickyBitmaps_) b.Reset();
+}
+
+ID2D1Bitmap1* StartScreenWindow::GetOrCreateStickyBitmap(int colorIndex, bool isWide) {
+    if (!d2d_ || !surface_.GetContext()) return nullptr;
+    int ci = std::clamp(colorIndex, 0, static_cast<int>(PaperTheme::StickyPalette.size()) - 1);
+    auto& slot = isWide ? wideStickyBitmaps_[ci] : squareStickyBitmaps_[ci];
+    if (!slot) {
+        float strength = static_cast<float>(settings_.textureStrengthPct) / 100.0f;
+        d2d_->GetTextures().CreateTintedStickyBitmap(
+            surface_.GetContext(),
+            isWide,
+            PaperTheme::StickyPalette[ci].paperFill,
+            slot,
+            strength
+        );
     }
+    return slot.Get();
 }
 
 void StartScreenWindow::ApplySettings(const ShellSettings& settings, bool rebuildTextures) {
     bool styleToWallpaper = (settings.backdropStyle == BackdropStyle::Wallpaper);
     settings_ = settings;
+    if (!surface_.IsInitialized()) {
+        return;
+    }
     if (rebuildTextures) {
         InitRealPaperAssets();
     }
@@ -349,25 +387,21 @@ void StartScreenWindow::EnsureWallpaperLoaded(bool forceReload) {
     auto* wic = d2d_->GetWICFactory();
     if (!wic) return;
 
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder))) {
-        return;
-    }
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame))) return;
-
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(wic->CreateFormatConverter(&converter))) return;
-    if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0f, WICBitmapPaletteTypeCustom))) {
-        return;
-    }
-
-    if (SUCCEEDED(surface_.GetContext()->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &wallpaperBitmap_))) {
+    UINT maxW = std::max(1u, surface_.PixelWidth());
+    UINT maxH = std::max(1u, surface_.PixelHeight());
+    if (IconConverter::LoadScaledBitmap1FromFile(wic, surface_.GetContext(), wpath, maxW, maxH, wallpaperBitmap_)) {
         loadedWallpaperPath_ = std::move(wpath);
     }
 }
 
 void StartScreenWindow::OnCatalogUpdated() {
+    if (!surface_.IsInitialized()) {
+        if (catalog_) {
+            pinsStore_.EnsureDefaultsIfEmpty(*catalog_, 28);
+            pinsStore_.AssignMissingPositions(28);
+        }
+        return;
+    }
     if (catalog_) {
         auto fg = ComputeFreeGridMetrics();
         pinsStore_.EnsureDefaultsIfEmpty(*catalog_, fg.maxGridCols);
@@ -429,8 +463,7 @@ void StartScreenWindow::SwitchLayer(LayerMode mode) {
     hoveredPinBtn_ = false;
     layerSlideOffset_ = goingDown ? 46.0f : -46.0f;
     RebuildLayout();
-    SetTimer(hwnd_, kTimerStartAnim, 10, nullptr);
-    Render();
+    RequestAnimFrame();
 }
 
 StartScreenWindow::FreeGridMetrics StartScreenWindow::ComputeFreeGridMetrics() const {
@@ -616,7 +649,7 @@ void StartScreenWindow::Open() {
     UINT dpi = GetDpiForWindow(hwnd_);
 
     SetWindowPos(hwnd_, HWND_TOPMOST, mi.rcMonitor.left, mi.rcMonitor.top, w, h, SWP_SHOWWINDOW);
-    surface_.Resize(static_cast<UINT>(w), static_cast<UINT>(h), static_cast<float>(dpi));
+    if (!EnsureSurfaceReady(w, h, dpi)) return;
 
     activeLayer_ = (settings_.defaultStartLayer == 1) ? LayerMode::AllApps : LayerMode::Pinned;
     editMode_ = false;
@@ -653,8 +686,7 @@ void StartScreenWindow::Open() {
     animating_ = true;
 
     SetForegroundWindow(hwnd_);
-    SetTimer(hwnd_, kTimerStartAnim, 10, nullptr);
-    Render();
+    RequestAnimFrame();
 
     if (onVisibilityChanged) onVisibilityChanged(true);
 }
@@ -667,9 +699,10 @@ void StartScreenWindow::OpenInEditMode() {
     }
     // Jump immediately into Layer 0 Edit Mode
     animating_ = false;
+    animActive_ = false;
     animProgress_ = 1.0f;
     animTarget_ = 1.0f;
-    KillTimer(hwnd_, kTimerStartAnim);
+    cardsSnapshot_.Reset();
     activeLayer_ = LayerMode::Pinned;
     SetEditMode(true);
     SetForegroundWindow(hwnd_);
@@ -694,7 +727,7 @@ void StartScreenWindow::Close() {
     animDurationMs_ = std::max(80.0f, static_cast<float>(settings_.animDurationMs) * 0.72f);
     animating_ = true;
 
-    SetTimer(hwnd_, kTimerStartAnim, 10, nullptr);
+    RequestAnimFrame();
     if (onVisibilityChanged) onVisibilityChanged(false);
 }
 
@@ -822,21 +855,8 @@ ID2D1Bitmap1* StartScreenWindow::GetOrCreateCustomImageBitmap(const std::wstring
     auto* wic = d2d_->GetWICFactory();
     if (!wic) return nullptr;
 
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder))) {
-        return nullptr;
-    }
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame))) return nullptr;
-
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(wic->CreateFormatConverter(&converter))) return nullptr;
-    if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0f, WICBitmapPaletteTypeCustom))) {
-        return nullptr;
-    }
-
     ComPtr<ID2D1Bitmap1> bmp;
-    if (SUCCEEDED(surface_.GetContext()->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &bmp))) {
+    if (IconConverter::LoadScaledBitmap1FromFile(wic, surface_.GetContext(), path, 640, 640, bmp)) {
         auto* raw = bmp.Get();
         customImageBitmaps_[path] = std::move(bmp);
         return raw;
@@ -898,11 +918,22 @@ IDWriteTextFormat* StartScreenWindow::GetOrCreateCustomTextFormat(
     return raw;
 }
 
-void StartScreenWindow::StepAnimation() {
+void StartScreenWindow::RequestAnimFrame() {
+    if (!animActive_) {
+        animActive_ = true;
+        lastAnimStepMs_ = D2DContext::NowMs();
+    }
+}
+
+void StartScreenWindow::StepAnimationFrame(double nowMs) {
+    if (!animActive_) return;
+    double dtSec = std::clamp((nowMs - lastAnimStepMs_) / 1000.0, 0.001, 0.050);
+    lastAnimStepMs_ = nowMs;
+
     bool needMore = false;
 
     if (animating_) {
-        double elapsed = D2DContext::NowMs() - animStartMs_;
+        double elapsed = nowMs - animStartMs_;
         float t = Clamp01(static_cast<float>(elapsed / animDurationMs_));
         float eased = (animTarget_ > animStart_) ? EaseOutQuint(t) : EaseInCubic(t);
         animProgress_ = Lerp(animStart_, animTarget_, eased);
@@ -912,7 +943,11 @@ void StartScreenWindow::StepAnimation() {
             animating_ = false;
             if (animProgress_ <= 0.001f) {
                 ShowWindow(hwnd_, SW_HIDE);
+                animActive_ = false;
+                ReleaseHiddenResources();
+                return;
             } else {
+                cardsSnapshot_.Reset();
                 ShowSearchOverlay(true);
             }
         } else {
@@ -920,16 +955,20 @@ void StartScreenWindow::StepAnimation() {
         }
     }
 
-    if (std::fabs(layerSlideOffset_) > 0.5f) {
-        layerSlideOffset_ *= 0.72f;
+    // Frame-rate-independent exponential smoothing (identical feel across 60Hz..240Hz)
+    const float slideDecay = std::exp(-19.7f * static_cast<float>(dtSec));
+    const float scrollAlpha = 1.0f - std::exp(-21.4f * static_cast<float>(dtSec));
+
+    if (std::fabs(layerSlideOffset_) > 0.4f) {
+        layerSlideOffset_ *= slideDecay;
         needMore = true;
     } else {
         layerSlideOffset_ = 0.0f;
     }
 
     float scrollDiff = scrollTargetY_ - scrollY_;
-    if (std::fabs(scrollDiff) > 0.4f) {
-        scrollY_ += scrollDiff * 0.30f;
+    if (std::fabs(scrollDiff) > 0.3f) {
+        scrollY_ += scrollDiff * scrollAlpha;
         needMore = true;
     } else {
         scrollY_ = scrollTargetY_;
@@ -938,7 +977,7 @@ void StartScreenWindow::StepAnimation() {
     Render();
 
     if (!needMore) {
-        KillTimer(hwnd_, kTimerStartAnim);
+        animActive_ = false;
     }
 }
 
@@ -1300,9 +1339,9 @@ void StartScreenWindow::RenderForegroundPaper(ID2D1DeviceContext* ctx, float ver
                 );
             } else {
                 // Icon / Paper Mode: photographed sticky paper texture + top accent tape
-                ID2D1Bitmap1* noteTex = isHorizontal ? wideStickyBitmaps_[ci].Get() : squareStickyBitmaps_[ci].Get();
+                ID2D1Bitmap1* noteTex = GetOrCreateStickyBitmap(ci, isHorizontal);
                 if (noteTex) {
-                    ctx->DrawBitmap(noteTex, tr, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    ctx->DrawBitmap(noteTex, tr, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
                     float barH = (isSmallSq || isHalfWide) ? 2.5f : 3.5f;
                     solidBrush_->SetColor(spec.accentBar);
                     ctx->FillRectangle(D2D1::RectF(tr.left, tr.top, tr.right, tr.top + barH), solidBrush_.Get());
@@ -1336,7 +1375,7 @@ void StartScreenWindow::RenderForegroundPaper(ID2D1DeviceContext* ctx, float ver
             auto drawAppIcon = [&](const D2D1_RECT_F& iconRc) {
                 ID2D1Bitmap1* bmp = GetOrCreateAppBitmap(*card.app);
                 if (bmp) {
-                    ctx->DrawBitmap(bmp, iconRc, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    ctx->DrawBitmap(bmp, iconRc, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
                 } else {
                     solidBrush_->SetColor(spec.accentBar);
                     ctx->FillRoundedRectangle(D2D1::RoundedRect(iconRc, 8.0f, 8.0f), solidBrush_.Get());
@@ -1594,7 +1633,7 @@ void StartScreenWindow::RenderForegroundPaper(ID2D1DeviceContext* ctx, float ver
             D2D1_RECT_F iconRc = D2D1::RectF(sr.left + 14.0f, cy - 12.0f, sr.left + 38.0f, cy + 12.0f);
             ID2D1Bitmap1* bmp = GetOrCreateAppBitmap(*item.app);
             if (bmp) {
-                ctx->DrawBitmap(bmp, iconRc, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                ctx->DrawBitmap(bmp, iconRc, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
             } else {
                 solidBrush_->SetColor(accent);
                 ctx->FillRoundedRectangle(D2D1::RoundedRect(iconRc, 5.0f, 5.0f), solidBrush_.Get());
@@ -1933,19 +1972,13 @@ LRESULT CALLBACK StartScreenWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
 
 LRESULT StartScreenWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-    case WM_TIMER:
-        if (wParam == kTimerStartAnim) {
-            StepAnimation();
-        }
-        return 0;
-
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         float viewH = surface_.DipHeight() - kHeaderBottomY - 16.0f;
         float totalH = std::max(0.0f, contentBottomY_ - kHeaderBottomY);
         float maxScroll = std::max(0.0f, totalH - viewH);
         scrollTargetY_ = std::clamp(scrollTargetY_ - (delta / 120.0f) * 110.0f, 0.0f, maxScroll);
-        SetTimer(hwnd_, kTimerStartAnim, 10, nullptr);
+        RequestAnimFrame();
         return 0;
     }
 

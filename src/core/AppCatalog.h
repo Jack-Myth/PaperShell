@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace PaperShell {
@@ -17,8 +18,11 @@ struct AppEntry {
     std::wstring name;
     std::wstring nameLower;
     std::wstring groupName;   // Start Menu folder name (e.g., "常规", "Visual Studio", "系统与应用")
+    std::wstring groupNameLower;
     std::wstring aumid;       // Set for AppsFolder / UWP apps
+    std::wstring aumidLower;
     std::wstring shortcutPath;// Set for Start Menu .lnk shortcuts
+    std::wstring shortcutPathLower;
     IconPixels icon;
 };
 
@@ -60,7 +64,8 @@ private:
         const std::wstring& currentDir,
         const std::wstring& groupLabel,
         IWICImagingFactory* wic,
-        std::vector<AppEntryPtr>& outApps
+        std::vector<AppEntryPtr>& outApps,
+        std::unordered_set<std::wstring>& seenNames
     );
     static std::wstring ToLower(const std::wstring& s);
 

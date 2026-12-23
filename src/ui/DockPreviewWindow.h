@@ -23,7 +23,7 @@ public:
         std::wstring title;
         bool isMinimized = false;
         bool isActive = false;
-        IconPixels icon;
+        IconPixelsPtr icon;
     };
 
     DockPreviewWindow() = default;

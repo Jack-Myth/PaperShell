@@ -29,7 +29,7 @@ struct DesktopItem {
     int gridRow = 0;
     bool selected = false;
     bool isCut = false;
-    IconPixels icon;
+    IconPixelsPtr icon;
 };
 
 // Manages merged User + Public desktop files, virtual This PC & Recycle Bin entries,
@@ -84,7 +84,7 @@ private:
 
     struct CachedIcon {
         FILETIME writeTime{};
-        IconPixels pixels;
+        IconPixelsPtr pixels;
     };
 
     void LoadLayout();
@@ -107,6 +107,9 @@ private:
     std::vector<DesktopItem> items_;
     std::unordered_map<std::wstring, GridPos> savedLayout_;
     std::unordered_map<std::wstring, CachedIcon> iconCache_;
+    IconPixelsPtr cachedThisPcIcon_;
+    std::wstring cachedThisPcPath_;
+    IconPixelsPtr cachedRecycleBinIcon_;
 
     HANDLE stopEvent_ = nullptr;
     std::thread watcherThread_;

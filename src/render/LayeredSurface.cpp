@@ -14,7 +14,7 @@ bool LayeredSurface::Initialize(const D2DContext& d2d, HWND hwnd, UINT pixelWidt
     dpi_ = std::max(96.0f, dpi);
 
     if (!shared_->CreateDeviceContext(d2dContext_)) return false;
-    shared_->CreatePaperGrainBrush(d2dContext_.Get(), paperGrain_);
+    // paperGrain_ is created lazily in GetPaperGrain() only when a window falls back to procedural grain
 
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = pixelWidth_;
@@ -121,11 +121,21 @@ bool LayeredSurface::EndDraw() {
     HRESULT hr = d2dContext_->EndDraw();
     if (FAILED(hr)) return false;
 
-    hr = swapChain_->Present(1, 0);
+    // Non-blocking flip submission to DirectComposition; frame pacing is handled by a single
+    // unified DwmFlush() per frame in ShellApp::RunMessageLoop() so multiple animating windows
+    // never double-stall on VSync and always match native monitor refresh rate (60/120/144/240Hz).
+    hr = swapChain_->Present(0, 0);
     if (shared_ && shared_->GetDCompDevice()) {
         shared_->GetDCompDevice()->Commit();
     }
     return SUCCEEDED(hr);
+}
+
+ID2D1BitmapBrush* LayeredSurface::GetPaperGrain() const {
+    if (!paperGrain_ && shared_ && d2dContext_) {
+        shared_->CreatePaperGrainBrush(d2dContext_.Get(), paperGrain_);
+    }
+    return paperGrain_.Get();
 }
 
 void LayeredSurface::Shutdown() {

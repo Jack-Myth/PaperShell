@@ -40,6 +40,8 @@ public:
     DockDisplayMode GetDisplayMode() const { return displayMode_; }
     void SetStartScreenVisible(bool visible);
     void ForceHide();
+    bool IsAnimating() const { return animActive_; }
+    void StepAnimationFrame(double nowMs);
 
     std::function<void()> onOpenSettings;
 
@@ -74,7 +76,7 @@ private:
     void UpdateWindowGeometry();
     void BeginReveal();
     void BeginHide();
-    void StepAnimation();
+    void RequestAnimFrame();
     void Render();
 
     D2D1_RECT_F GetCardRect() const;
@@ -109,9 +111,14 @@ private:
     HWND menuHostHwnd_ = nullptr;
     LayeredSurface surface_;
     DockPreviewWindow preview_;
+    ComPtr<ID2D1SolidColorBrush> solidBrush_;
     ComPtr<ID2D1BitmapBrush> realPaperBrush_;
     ComPtr<IDWriteTextFormat> fontTooltip_;
     ComPtr<IDWriteTextFormat> fontFallbackGlyph_;
+    std::wstring cachedTooltipText_;
+    ComPtr<IDWriteTextLayout> cachedTooltipLayout_;
+    float cachedTooltipWidth_ = 0.0f;
+    std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap1>> iconBitmapCache_;
 
     struct PinnedDef {
         std::wstring title;
@@ -155,8 +162,10 @@ private:
     float revealStart_ = 0.0f;
     float revealTarget_ = 0.0f;
     double animStartMs_ = 0.0;
+    double lastAnimStepMs_ = 0.0;
     float animDurationMs_ = 200.0f;
     bool animating_ = false;
+    bool animActive_ = false;
 };
 
 } // namespace PaperShell

@@ -275,21 +275,47 @@ void TopBarWindow::UpdateClockText(bool forceRedraw) {
 }
 
 void TopBarWindow::RebuildTrayBitmaps() {
+    if (!tray_ || !surface_.GetContext()) {
+        trayItems_.clear();
+        overflowCount_ = 0;
+        return;
+    }
+
+    // Preserve already-uploaded GPU bitmaps keyed by stableKey so tooltip/state updates don't re-upload textures
+    std::unordered_map<std::wstring, std::pair<uint64_t, ComPtr<ID2D1Bitmap1>>> prevBitmaps;
+    prevBitmaps.reserve(trayItems_.size());
+    for (auto& old : trayItems_) {
+        if (!old.stableKey.empty() && old.bitmap) {
+            prevBitmaps.emplace(std::move(old.stableKey), std::make_pair(old.iconVersion, std::move(old.bitmap)));
+        }
+    }
+
     trayItems_.clear();
     overflowCount_ = 0;
-    if (!tray_ || !surface_.GetContext()) return;
 
     const auto& icons = tray_->GetIcons();
+    const auto visibleIndices = tray_->GetTopBarVisibleIndices();
+    std::vector<bool> isVisibleOnBar(icons.size(), false);
+    for (size_t idx : visibleIndices) {
+        if (idx < icons.size()) isVisibleOnBar[idx] = true;
+    }
+
     for (size_t i = 0; i < icons.size(); ++i) {
         if (icons[i].hidden) continue;
-        if (!tray_->IsShownOnTopBar(i)) {
+        if (!isVisibleOnBar[i]) {
             ++overflowCount_;
             continue;
         }
         VisibleTrayItem item;
         item.serviceIndex = i;
+        item.stableKey = icons[i].stableKey;
+        item.iconVersion = icons[i].iconVersion;
         item.tooltip = icons[i].tooltip;
-        if (icons[i].icon.IsValid()) {
+
+        auto pit = !item.stableKey.empty() ? prevBitmaps.find(item.stableKey) : prevBitmaps.end();
+        if (pit != prevBitmaps.end() && pit->second.first == item.iconVersion && pit->second.second) {
+            item.bitmap = pit->second.second;
+        } else if (icons[i].icon.IsValid()) {
             IconConverter::PixelsToD2DBitmap(surface_.GetContext(), icons[i].icon, item.bitmap);
         }
         trayItems_.push_back(std::move(item));
@@ -313,7 +339,7 @@ void TopBarWindow::RebuildTrayBitmaps() {
         }
         RECT ovScreen = toScreen(GetOverflowButtonRect());
         for (size_t i = 0; i < icons.size(); ++i) {
-            if (!icons[i].hidden && !tray_->IsShownOnTopBar(i)) {
+            if (!icons[i].hidden && !isVisibleOnBar[i]) {
                 tray_->UpdateIconScreenRect(i, ovScreen);
             }
         }
@@ -524,7 +550,7 @@ void TopBarWindow::Render() {
     if (realPaperBrush_) {
         ctx->FillRectangle(D2D1::RectF(0, 0, w, h), realPaperBrush_.Get());
     } else {
-        D2DContext::FillPaperRect(ctx, D2D1::RectF(0, 0, w, h), PaperTheme::PaperTopBar, surface_.GetPaperGrain(), 0.22f);
+        D2DContext::FillPaperRect(ctx, solidBrush_.Get(), D2D1::RectF(0, 0, w, h), PaperTheme::PaperTopBar, surface_.GetPaperGrain(), 0.22f);
     }
 
     // Crisp bottom cut hairline
@@ -595,22 +621,8 @@ void TopBarWindow::Render() {
         }
     }
 
-    RECT winRect{};
-    GetWindowRect(hwnd_, &winRect);
-    float scale = surface_.Dpi() / 96.0f;
-
     for (size_t i = 0; i < trayItems_.size(); ++i) {
         D2D1_RECT_F tr = GetTrayIconRect(i);
-
-        RECT screenRc{
-            winRect.left + static_cast<LONG>(std::lround(tr.left * scale)),
-            winRect.top + static_cast<LONG>(std::lround(tr.top * scale)),
-            winRect.left + static_cast<LONG>(std::lround(tr.right * scale)),
-            winRect.top + static_cast<LONG>(std::lround(tr.bottom * scale))
-        };
-        if (tray_) {
-            tray_->UpdateIconScreenRect(trayItems_[i].serviceIndex, screenRc);
-        }
 
         drawHoverPill(tr, false, hover_.kind == HitKind::TrayIcon && hover_.index == static_cast<int>(i));
 
@@ -618,7 +630,7 @@ void TopBarWindow::Render() {
             float cx = (tr.left + tr.right) * 0.5f;
             float cy = (tr.top + tr.bottom) * 0.5f;
             D2D1_RECT_F iconRc = D2D1::RectF(cx - 8.5f, cy - 8.5f, cx + 8.5f, cy + 8.5f);
-            ctx->DrawBitmap(trayItems_[i].bitmap.Get(), iconRc, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            ctx->DrawBitmap(trayItems_[i].bitmap.Get(), iconRc, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
         } else {
             solidBrush_->SetColor(PaperTheme::AccentPen);
             ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F((tr.left + tr.right) * 0.5f, (tr.top + tr.bottom) * 0.5f), 4.0f, 4.0f), solidBrush_.Get());
@@ -954,21 +966,23 @@ LRESULT TopBarWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_TIMER:
         if (wParam == kTimerClock) {
-            UpdateClockText(true);
-            ++slowPollTick_;
-            if (slowPollTick_ >= 3) {
-                slowPollTick_ = 0;
-                if (sysStatus_ && sysStatus_->Refresh(true)) {
-                    Invalidate();
-                }
-                if (tray_) {
-                    tray_->EnsureTopmostZOrder();
-                    tray_->PruneDeadIcons();
+            if (!hiddenForFullscreen_) {
+                UpdateClockText(true);
+                ++slowPollTick_;
+                if (slowPollTick_ >= 3) {
+                    slowPollTick_ = 0;
+                    if (sysStatus_ && sysStatus_->Refresh(true)) {
+                        Invalidate();
+                    }
+                    if (tray_) {
+                        tray_->EnsureTopmostZOrder();
+                        tray_->PruneDeadIcons();
+                    }
                 }
             }
         } else if (wParam == kTimerFastStatus) {
             UpdateFullscreenVisibility();
-            if (sysStatus_ && sysStatus_->Refresh(false)) {
+            if (!hiddenForFullscreen_ && sysStatus_ && sysStatus_->Refresh(false)) {
                 if (flyout_.IsVisible() && flyout_.CurrentMode() == TrayFlyoutWindow::Mode::Volume) {
                     flyout_.RefreshIfVisible();
                 }

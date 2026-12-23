@@ -1,14 +1,92 @@
 #include "core/WindowTracker.h"
 #include "core/AppCatalog.h"
 
+#include <appmodel.h>
 #include <dwmapi.h>
+#include <propkey.h>
+#include <propsys.h>
 #include <shellapi.h>
+#include <shlwapi.h>
+#include <shobjidl.h>
 #include <winver.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <cstdio>
 
 namespace PaperShell {
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+std::wstring ReadPropString(IPropertyStore* store, REFPROPERTYKEY key) {
+    if (!store) return {};
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    std::wstring out;
+    if (SUCCEEDED(store->GetValue(key, &pv))) {
+        if (pv.vt == VT_LPWSTR && pv.pwszVal && pv.pwszVal[0] != L'\0') {
+            out = pv.pwszVal;
+        }
+        PropVariantClear(&pv);
+    }
+    return out;
+}
+
+std::wstring ExpandEnvString(const std::wstring& in) {
+    if (in.find(L'%') == std::wstring::npos) return in;
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD n = ExpandEnvironmentStringsW(in.c_str(), buf, ARRAYSIZE(buf));
+    if (n > 0 && n < ARRAYSIZE(buf)) return std::wstring(buf);
+    return in;
+}
+
+// Extracts an existing executable path from a PKEY_AppUserModel_RelaunchCommand string
+// (e.g., `"D:\Steam\steam.exe" -silent` or `D:\Steam\steam.exe`).
+std::wstring ExtractExeFromRelaunchCommand(const std::wstring& rawCmd) {
+    std::wstring cmd = ExpandEnvString(rawCmd);
+    while (!cmd.empty() && (cmd.front() == L' ' || cmd.front() == L'\t')) cmd.erase(cmd.begin());
+    if (cmd.empty()) return {};
+
+    auto isValidExeFile = [](const std::wstring& p) -> bool {
+        if (p.empty()) return false;
+        DWORD attrs = GetFileAttributesW(p.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+
+    if (cmd.front() == L'"') {
+        size_t close = cmd.find(L'"', 1);
+        if (close != std::wstring::npos) {
+            std::wstring candidate = cmd.substr(1, close - 1);
+            if (isValidExeFile(candidate)) return candidate;
+        }
+        return {};
+    }
+
+    if (isValidExeFile(cmd)) return cmd;
+
+    // Unquoted path possibly containing spaces before arguments: try splitting at each space
+    for (size_t pos = cmd.find(L' '); pos != std::wstring::npos; pos = cmd.find(L' ', pos + 1)) {
+        std::wstring candidate = cmd.substr(0, pos);
+        if (isValidExeFile(candidate)) return candidate;
+    }
+    return {};
+}
+
+std::wstring ResolveDisplayNameResource(const std::wstring& raw) {
+    if (raw.empty()) return {};
+    if (raw.front() == L'@') {
+        wchar_t buf[256]{};
+        if (SUCCEEDED(SHLoadIndirectString(raw.c_str(), buf, ARRAYSIZE(buf), nullptr)) && buf[0] != L'\0') {
+            return std::wstring(buf);
+        }
+        return {};
+    }
+    return raw;
+}
+
+} // namespace
 
 WindowTracker* WindowTracker::instance_ = nullptr;
 
@@ -32,8 +110,28 @@ bool WindowTracker::Initialize(HWND hostHwnd, IWICImagingFactory* wic) {
         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
     );
 
-    eventHook2_ = SetWinEventHook(
-        EVENT_OBJECT_CREATE,
+    eventHookShowHide_ = SetWinEventHook(
+        EVENT_OBJECT_DESTROY,
+        EVENT_OBJECT_HIDE,
+        nullptr,
+        &WindowTracker::WinEventProc,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+    );
+
+    eventHookName_ = SetWinEventHook(
+        EVENT_OBJECT_NAMECHANGE,
+        EVENT_OBJECT_NAMECHANGE,
+        nullptr,
+        &WindowTracker::WinEventProc,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+    );
+
+    eventHookCloak_ = SetWinEventHook(
+        EVENT_OBJECT_CLOAKED,
         EVENT_OBJECT_UNCLOAKED,
         nullptr,
         &WindowTracker::WinEventProc,
@@ -51,9 +149,17 @@ void WindowTracker::Shutdown() {
         UnhookWinEvent(eventHook1_);
         eventHook1_ = nullptr;
     }
-    if (eventHook2_) {
-        UnhookWinEvent(eventHook2_);
-        eventHook2_ = nullptr;
+    if (eventHookShowHide_) {
+        UnhookWinEvent(eventHookShowHide_);
+        eventHookShowHide_ = nullptr;
+    }
+    if (eventHookName_) {
+        UnhookWinEvent(eventHookName_);
+        eventHookName_ = nullptr;
+    }
+    if (eventHookCloak_) {
+        UnhookWinEvent(eventHookCloak_);
+        eventHookCloak_ = nullptr;
     }
     if (shellHookRegistered_ && hostHwnd_) {
         DeregisterShellHookWindow(hostHwnd_);
@@ -64,6 +170,7 @@ void WindowTracker::Shutdown() {
     }
     windows_.clear();
     mruOrder_.clear();
+    exeIconCache_.clear();
 }
 
 bool WindowTracker::IsTaskbarWindow(HWND hwnd) {
@@ -212,6 +319,21 @@ void CALLBACK WindowTracker::WinEventProc(
     DWORD
 ) {
     if (!instance_ || !hwnd || idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+    switch (event) {
+    case EVENT_SYSTEM_FOREGROUND:
+    case EVENT_SYSTEM_MOVESIZEEND:
+    case EVENT_SYSTEM_MINIMIZESTART:
+    case EVENT_SYSTEM_MINIMIZEEND:
+    case EVENT_OBJECT_DESTROY:
+    case EVENT_OBJECT_SHOW:
+    case EVENT_OBJECT_HIDE:
+    case EVENT_OBJECT_NAMECHANGE:
+    case EVENT_OBJECT_CLOAKED:
+    case EVENT_OBJECT_UNCLOAKED:
+        break;
+    default:
+        return;
+    }
     // Fast-path reject child windows before touching window tracking state
     if ((GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) != 0) return;
     instance_->OnWinEvent(event, hwnd);
@@ -223,6 +345,7 @@ void WindowTracker::OnWinEvent(DWORD event, HWND hwnd) {
         TrySuppressNativeShellWindow(hwnd);
         UpdateForeground(hwnd);
         NotifyChanged();
+        if (onGeometryChanged_) onGeometryChanged_();
         break;
     case EVENT_OBJECT_SHOW:
     case EVENT_OBJECT_UNCLOAKED:
@@ -231,6 +354,7 @@ void WindowTracker::OnWinEvent(DWORD event, HWND hwnd) {
         if (IsTaskbarWindow(hwnd)) {
             UpsertWindow(hwnd);
             NotifyChanged();
+            if (onGeometryChanged_) onGeometryChanged_();
         }
         break;
     case EVENT_SYSTEM_MINIMIZESTART:
@@ -239,37 +363,41 @@ void WindowTracker::OnWinEvent(DWORD event, HWND hwnd) {
                 w.isMinimized = true;
                 w.isActive = false;
                 NotifyChanged();
+                if (onGeometryChanged_) onGeometryChanged_();
                 break;
             }
         }
         break;
     case EVENT_OBJECT_DESTROY:
     case EVENT_OBJECT_HIDE:
-    case EVENT_OBJECT_CLOAKED:
+    case EVENT_OBJECT_CLOAKED: {
+        size_t before = windows_.size();
         RemoveWindow(hwnd);
-        NotifyChanged();
+        if (windows_.size() != before) {
+            NotifyChanged();
+            if (onGeometryChanged_) onGeometryChanged_();
+        }
         break;
+    }
     case EVENT_OBJECT_NAMECHANGE:
         for (auto& w : windows_) {
             if (w.hwnd == hwnd) {
-                UpsertWindow(hwnd);
-                NotifyChanged();
+                int len = GetWindowTextLengthW(hwnd);
+                if (len > 0) {
+                    std::wstring newTitle(len + 1, L'\0');
+                    GetWindowTextW(hwnd, newTitle.data(), len + 1);
+                    newTitle.resize(wcslen(newTitle.c_str()));
+                    if (newTitle != w.title) {
+                        w.title = std::move(newTitle);
+                        NotifyChanged();
+                    }
+                }
                 break;
             }
         }
         break;
     case EVENT_SYSTEM_MOVESIZEEND:
         if (onGeometryChanged_) onGeometryChanged_();
-        break;
-    case EVENT_OBJECT_LOCATIONCHANGE:
-        if (onGeometryChanged_) {
-            for (const auto& w : windows_) {
-                if (w.hwnd == hwnd) {
-                    onGeometryChanged_();
-                    break;
-                }
-            }
-        }
         break;
     default:
         break;
@@ -291,8 +419,17 @@ void WindowTracker::UpsertWindow(HWND hwnd) {
         if (w.hwnd == hwnd) {
             w.title = std::move(title);
             w.isMinimized = IsIconic(hwnd) != FALSE;
-            if (!w.icon.IsValid()) {
-                ExtractWindowIcon(hwnd, w.exePath, w.icon);
+            if (!w.propsQueried || (w.appUserModelId.empty() && w.relaunchExePath.empty())) {
+                std::wstring prevRelaunch = w.relaunchExePath;
+                QueryWindowAppProperties(hwnd, pid, w);
+                if (!w.relaunchExePath.empty() && w.relaunchExePath != prevRelaunch) {
+                    ExtractWindowIcon(hwnd, w.relaunchExePath, w.icon);
+                }
+            }
+            if ((!w.icon || !w.icon->IsValid()) && !w.iconAttempted) {
+                w.iconAttempted = true;
+                const std::wstring& iconExe = !w.relaunchExePath.empty() ? w.relaunchExePath : w.exePath;
+                ExtractWindowIcon(hwnd, iconExe, w.icon);
             }
             return;
         }
@@ -303,9 +440,12 @@ void WindowTracker::UpsertWindow(HWND hwnd) {
     item.pid = pid;
     item.title = std::move(title);
     item.exePath = QueryProcessPath(pid);
+    QueryWindowAppProperties(hwnd, pid, item);
     item.isMinimized = IsIconic(hwnd) != FALSE;
     item.isActive = (GetForegroundWindow() == hwnd);
-    ExtractWindowIcon(hwnd, item.exePath, item.icon);
+    item.iconAttempted = true;
+    const std::wstring& iconExe = !item.relaunchExePath.empty() ? item.relaunchExePath : item.exePath;
+    ExtractWindowIcon(hwnd, iconExe, item.icon);
 
     bool isActive = item.isActive;
     windows_.push_back(std::move(item));
@@ -374,6 +514,51 @@ void WindowTracker::UpdateForeground(HWND fgHwnd) {
     }
 }
 
+void WindowTracker::QueryWindowAppProperties(HWND hwnd, DWORD pid, TrackedWindow& item) {
+    item.propsQueried = true;
+
+    ComPtr<IPropertyStore> store;
+    if (hwnd && SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store))) && store) {
+        std::wstring aumid = ReadPropString(store.Get(), PKEY_AppUserModel_ID);
+        if (!aumid.empty()) {
+            item.appUserModelId = std::move(aumid);
+        }
+        std::wstring relaunchCmd = ReadPropString(store.Get(), PKEY_AppUserModel_RelaunchCommand);
+        if (!relaunchCmd.empty()) {
+            std::wstring exe = ExtractExeFromRelaunchCommand(relaunchCmd);
+            if (!exe.empty()) {
+                item.relaunchExePath = std::move(exe);
+            }
+        }
+        std::wstring dispRes = ReadPropString(store.Get(), PKEY_AppUserModel_RelaunchDisplayNameResource);
+        if (!dispRes.empty()) {
+            std::wstring resolved = ResolveDisplayNameResource(dispRes);
+            if (!resolved.empty()) {
+                item.relaunchDisplayName = std::move(resolved);
+            }
+        }
+    }
+
+    // Fall back to MSIX / UWP process-level AppUserModelID if the window didn't set PKEY_AppUserModel_ID
+    if (item.appUserModelId.empty() && pid != 0) {
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hProc) {
+            UINT32 len = 0;
+            if (GetApplicationUserModelId(hProc, &len, nullptr) == ERROR_INSUFFICIENT_BUFFER && len > 1 && len <= 512) {
+                std::wstring buf(len, L'\0');
+                if (GetApplicationUserModelId(hProc, &len, buf.data()) == ERROR_SUCCESS) {
+                    buf.resize(wcslen(buf.c_str()));
+                    if (!buf.empty()) {
+                        item.appUserModelId = std::move(buf);
+                        item.isPackagedAumid = true;
+                    }
+                }
+            }
+            CloseHandle(hProc);
+        }
+    }
+}
+
 std::wstring WindowTracker::QueryProcessPath(DWORD pid) {
     if (!pid) return {};
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -389,61 +574,70 @@ std::wstring WindowTracker::QueryProcessPath(DWORD pid) {
     return result;
 }
 
-bool WindowTracker::ExtractWindowIcon(HWND hwnd, const std::wstring& exePath, IconPixels& outPixels) {
+bool WindowTracker::ExtractWindowIcon(HWND hwnd, const std::wstring& exePath, IconPixelsPtr& outPixels) {
     if (!wic_) return false;
 
     HICON hIcon = nullptr;
     DWORD_PTR res = 0;
 
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 60, &res) && res) {
+    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 50, &res) && res) {
         hIcon = reinterpret_cast<HICON>(res);
     }
     if (!hIcon) {
         hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICON));
     }
-    if (!hIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 60, &res) && res) {
+    if (!hIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 50, &res) && res) {
         hIcon = reinterpret_cast<HICON>(res);
     }
     if (!hIcon) {
         hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICONSM));
     }
 
-    IconPixels winPixels;
+    auto winPixels = std::make_shared<IconPixels>();
     if (hIcon) {
-        IconConverter::HIconToPixels(wic_, hIcon, winPixels);
+        IconConverter::HIconToPixels(wic_, hIcon, *winPixels);
+        if (winPixels->IsValid()) {
+            IconConverter::DownscalePixels(wic_, *winPixels, 128);
+        }
     }
 
     // If the window already supplies a genuinely high-res HICON (>= 96px), keep it as-is.
-    if (winPixels.IsValid() && winPixels.width >= 96 && winPixels.height >= 96) {
+    if (winPixels->IsValid() && winPixels->width >= 96 && winPixels->height >= 96) {
         outPixels = std::move(winPixels);
         return true;
     }
 
     // Most Win32 windows only return a 32x32 ICON_BIG via WM_GETICON, which looks blurry when
-    // rendered at large Dock sizes (up to 96 DIP / 144-192 physical px). Upgrade to the
-    // executable's 256x256 shell icon (skipping ApplicationFrameHost.exe which hosts UWP apps).
+    // rendered at large Dock sizes. Upgrade to the executable's 128x128 shell icon (skipping UWP host).
     if (!exePath.empty()) {
         size_t slash = exePath.find_last_of(L"\\/");
         const wchar_t* fileName = (slash != std::wstring::npos) ? (exePath.c_str() + slash + 1) : exePath.c_str();
         const bool isUwpHost = (_wcsicmp(fileName, L"ApplicationFrameHost.exe") == 0);
 
         if (!isUwpHost) {
-            IconPixels exePixels;
+            IconPixelsPtr exePixels;
             auto it = exeIconCache_.find(exePath);
             if (it != exeIconCache_.end()) {
                 exePixels = it->second;
-            } else if (IconConverter::LoadHighResFileIcon(wic_, exePath, 256, exePixels) && exePixels.IsValid()) {
-                exeIconCache_[exePath] = exePixels;
+            } else {
+                auto loaded = std::make_shared<IconPixels>();
+                if (IconConverter::LoadHighResFileIcon(wic_, exePath, 128, *loaded) && loaded->IsValid()) {
+                    if (exeIconCache_.size() >= 96) {
+                        exeIconCache_.erase(exeIconCache_.begin());
+                    }
+                    exePixels = loaded;
+                    exeIconCache_[exePath] = std::move(loaded);
+                }
             }
 
-            if (exePixels.IsValid() && (!winPixels.IsValid() || exePixels.width > winPixels.width)) {
+            if (exePixels && exePixels->IsValid() && (!winPixels->IsValid() || exePixels->width > winPixels->width)) {
                 outPixels = std::move(exePixels);
                 return true;
             }
         }
     }
 
-    if (winPixels.IsValid()) {
+    if (winPixels->IsValid()) {
         outPixels = std::move(winPixels);
         return true;
     }

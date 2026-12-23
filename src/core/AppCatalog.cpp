@@ -38,7 +38,7 @@ bool EndsWithInsensitive(const std::wstring& str, const std::wstring& suffix) {
 }
 
 bool LoadShellItemIcon(const std::wstring& path, IWICImagingFactory* wic, IconPixels& out) {
-    return IconConverter::LoadHighResFileIcon(wic, path, 192, out);
+    return IconConverter::LoadHighResFileIcon(wic, path, 96, out);
 }
 
 } // namespace
@@ -70,7 +70,8 @@ void AppCatalog::ScanStartMenuDir(
     const std::wstring& currentDir,
     const std::wstring& groupLabel,
     IWICImagingFactory* wic,
-    std::vector<AppEntryPtr>& outApps
+    std::vector<AppEntryPtr>& outApps,
+    std::unordered_set<std::wstring>& seenNames
 ) {
     if (cancel_.load() || currentDir.empty()) return;
 
@@ -91,7 +92,7 @@ void AppCatalog::ScanStartMenuDir(
                 continue;
             }
             std::wstring subGroup = groupLabel.empty() ? std::wstring(fd.cFileName) : groupLabel;
-            ScanStartMenuDir(rootDir, fullPath, subGroup, wic, outApps);
+            ScanStartMenuDir(rootDir, fullPath, subGroup, wic, outApps, seenNames);
         } else if (EndsWithInsensitive(fd.cFileName, L".lnk") || EndsWithInsensitive(fd.cFileName, L".url")) {
             std::wstring fileName(fd.cFileName);
             size_t dot = fileName.rfind(L'.');
@@ -104,12 +105,22 @@ void AppCatalog::ScanStartMenuDir(
                 continue;
             }
 
+            std::wstring grp = groupLabel.empty() ? L"常规快捷方式" : groupLabel;
+            std::wstring dedupKey = grp + L"|" + lowerName;
+            if (!seenNames.insert(dedupKey).second) {
+                continue;
+            }
+            seenNames.insert(L"*|" + lowerName);
+
+            std::wstring pathLower = ToLower(fullPath);
             auto entry = std::make_shared<AppEntry>();
-            entry->id = L"lnk:" + ToLower(fullPath);
+            entry->id = L"lnk:" + pathLower;
             entry->name = displayName;
-            entry->nameLower = lowerName;
-            entry->groupName = groupLabel.empty() ? L"常规快捷方式" : groupLabel;
+            entry->nameLower = std::move(lowerName);
+            entry->groupName = grp;
+            entry->groupNameLower = ToLower(grp);
             entry->shortcutPath = fullPath;
+            entry->shortcutPathLower = std::move(pathLower);
             LoadShellItemIcon(fullPath, wic, entry->icon);
 
             outApps.push_back(std::move(entry));
@@ -129,21 +140,12 @@ void AppCatalog::ScanWorker(HWND notifyHwnd, UINT notifyMessage) {
     std::vector<AppEntryPtr> found;
     std::unordered_set<std::wstring> seenNames;
 
-    // 1. Scan real Start Menu folders & shortcuts (both User and All-Users)
+    // 1. Scan real Start Menu folders & shortcuts (both User and All-Users), deduplicating before icon extraction
     std::wstring userPrograms = GetKnownFolderPath(FOLDERID_Programs);
     std::wstring commonPrograms = GetKnownFolderPath(FOLDERID_CommonPrograms);
 
-    std::vector<AppEntryPtr> rawShortcuts;
-    ScanStartMenuDir(userPrograms, userPrograms, L"", wic.Get(), rawShortcuts);
-    ScanStartMenuDir(commonPrograms, commonPrograms, L"", wic.Get(), rawShortcuts);
-
-    for (auto& app : rawShortcuts) {
-        std::wstring dedupKey = app->groupName + L"|" + app->nameLower;
-        if (seenNames.insert(dedupKey).second) {
-            seenNames.insert(L"*|" + app->nameLower);
-            found.push_back(std::move(app));
-        }
-    }
+    ScanStartMenuDir(userPrograms, userPrograms, L"", wic.Get(), found, seenNames);
+    ScanStartMenuDir(commonPrograms, commonPrograms, L"", wic.Get(), found, seenNames);
 
     // 2. Supplement with UWP / MSIX & System apps from FOLDERID_AppsFolder
     ComPtr<IShellItem> appsFolder;
@@ -187,20 +189,24 @@ void AppCatalog::ScanWorker(HWND notifyHwnd, UINT notifyMessage) {
                         entry->name = displayName;
                         entry->nameLower = lowerName;
                         entry->groupName = L"系统与应用";
+                        entry->groupNameLower = L"系统与应用";
                         entry->aumid = aumid;
+                        entry->aumidLower = ToLower(aumid);
 
                         ComPtr<IShellItemImageFactory> imgFactory;
                         if (SUCCEEDED(item.As(&imgFactory))) {
                             HBITMAP hBmp = nullptr;
-                            SIZE sz{ 192, 192 };
+                            SIZE sz{ 96, 96 };
                             if (SUCCEEDED(imgFactory->GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hBmp)) && hBmp) {
                                 IconConverter::HBitmapToPixels(hBmp, entry->icon);
                                 DeleteObject(hBmp);
                                 IconConverter::TrimJumboCornerPadding(entry->icon);
+                                IconConverter::DownscalePixels(wic.Get(), entry->icon, 96);
                             } else if (SUCCEEDED(imgFactory->GetImage(sz, SIIGBF_RESIZETOFIT, &hBmp)) && hBmp) {
                                 IconConverter::HBitmapToPixels(hBmp, entry->icon);
                                 DeleteObject(hBmp);
                                 IconConverter::TrimJumboCornerPadding(entry->icon);
+                                IconConverter::DownscalePixels(wic.Get(), entry->icon, 96);
                             }
                         }
                         found.push_back(std::move(entry));
@@ -276,7 +282,7 @@ std::vector<AppEntryPtr> AppCatalog::Search(const std::wstring& query) const {
             prefixMatches.push_back(app);
         } else if (pos != std::wstring::npos) {
             substrMatches.push_back(app);
-        } else if (ToLower(app->groupName).find(q) != std::wstring::npos) {
+        } else if (app->groupNameLower.find(q) != std::wstring::npos) {
             substrMatches.push_back(app);
         }
     }
@@ -298,8 +304,8 @@ AppEntryPtr AppCatalog::FindByHint(const std::wstring& keyword) const {
     std::wstring q = ToLower(keyword);
     for (const auto& app : apps_) {
         if (app->nameLower.find(q) != std::wstring::npos ||
-            ToLower(app->aumid).find(q) != std::wstring::npos ||
-            ToLower(app->shortcutPath).find(q) != std::wstring::npos) {
+            app->aumidLower.find(q) != std::wstring::npos ||
+            app->shortcutPathLower.find(q) != std::wstring::npos) {
             return app;
         }
     }

@@ -4,9 +4,10 @@
 
 namespace PaperShell {
 
-inline constexpr UINT WM_PAPERSHELL_TOGGLE_START    = WM_APP + 201;
-inline constexpr UINT WM_PAPERSHELL_EMERGENCY_EXIT  = WM_APP + 202;
-inline constexpr UINT WM_PAPERSHELL_TOGGLE_TASKVIEW = WM_APP + 203;
+inline constexpr UINT WM_PAPERSHELL_TOGGLE_START     = WM_APP + 201;
+inline constexpr UINT WM_PAPERSHELL_EMERGENCY_EXIT   = WM_APP + 202;
+inline constexpr UINT WM_PAPERSHELL_TOGGLE_TASKVIEW  = WM_APP + 203;
+inline constexpr UINT WM_PAPERSHELL_TOGGLE_CLIPBOARD = WM_APP + 204;
 
 // Low-level keyboard hook that:
 // 1. Intercepts a clean solo Win key tap to toggle the PaperShell Start Screen
@@ -34,7 +35,8 @@ private:
     bool winDown_ = false;
     bool winComboUsed_ = false;
     bool winTabSwallowed_ = false;
-    bool winTabUsedThisChord_ = false;
+    bool winVSwallowed_ = false;
+    bool winChordMasked_ = false;
     DWORD activeWinVk_ = 0;
 };
 

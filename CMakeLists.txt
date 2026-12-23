@@ -54,6 +54,8 @@ add_executable(PaperShell WIN32
     src/ui/HotCornerManager.cpp
     src/ui/TaskViewWindow.h
     src/ui/TaskViewWindow.cpp
+    src/ui/ClipboardHistoryWindow.h
+    src/ui/ClipboardHistoryWindow.cpp
     src/ui/StartScreenWindow.h
     src/ui/StartScreenWindow.cpp
     src/ui/SettingsWindow.h

@@ -30,6 +30,8 @@ public:
 
     HWND GetHwnd() const { return hwnd_; }
     bool IsOpen() const { return open_ || (animating_ && animTarget_ > 0.5f); }
+    bool IsAnimating() const { return animActive_; }
+    void StepAnimationFrame(double nowMs);
 
     void Open();
     void OpenInEditMode();
@@ -92,7 +94,10 @@ private:
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     void CreateSearchOverlay(HINSTANCE hInst);
+    bool EnsureSurfaceReady(int w, int h, UINT dpi);
+    void ReleaseHiddenResources();
     void InitRealPaperAssets();
+    ID2D1Bitmap1* GetOrCreateStickyBitmap(int colorIndex, bool isWide);
     void PositionSearchOverlay();
     void ShowSearchOverlay(bool show);
 
@@ -106,7 +111,7 @@ private:
     void EnsureWallpaperLoaded(bool forceReload = false);
 
     void CaptureCardsSnapshot();
-    void StepAnimation();
+    void RequestAnimFrame();
     void Render();
     void RenderBackdrop(ID2D1DeviceContext* ctx, float alpha);
     void RenderForegroundPaper(ID2D1DeviceContext* ctx, float verticalOffsetDip);
@@ -205,10 +210,12 @@ private:
     bool open_ = false;
     bool menuOpen_ = false;
     bool animating_ = false;
+    bool animActive_ = false;
     float animProgress_ = 0.0f;
     float animStart_ = 0.0f;
     float animTarget_ = 0.0f;
     double animStartMs_ = 0.0;
+    double lastAnimStepMs_ = 0.0;
     float animDurationMs_ = 220.0f;
 
     float layerSlideOffset_ = 0.0f;

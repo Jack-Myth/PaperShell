@@ -19,6 +19,8 @@ struct TrayIconEntry {
     UINT version = 0;
     bool hidden = false;
     bool showStandardTip = true; // For v4 icons: true only if NIF_SHOWTIP is set; false means app draws its own hover popup (e.g., QQ message box)
+    bool fallbackIconAttempted = false;
+    uint64_t iconVersion = 0;    // Incremented only when icon pixels actually change
     std::wstring tooltip;
     std::wstring exeName;
     std::wstring stableKey; // Persistent key across restarts (GUID or exeName#uID)
@@ -64,6 +66,7 @@ public:
 
     // Pinning preference between TopBar and Overflow drawer (persisted in %APPDATA%\PaperShell\tray_pins.txt)
     bool IsShownOnTopBar(size_t index, int maxAutoVisible = 5) const;
+    std::vector<size_t> GetTopBarVisibleIndices(int maxAutoVisible = 5) const;
     bool IsExplicitlyPinned(const std::wstring& stableKey) const;
     void SetPinnedToTopBar(const std::wstring& stableKey, bool pinned);
     void TogglePinnedToTopBar(size_t index, int maxAutoVisible = 5);

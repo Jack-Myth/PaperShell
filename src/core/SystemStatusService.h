@@ -71,7 +71,7 @@ public:
 
 private:
     void RebindDefaultAudioEndpoint();
-    bool RefreshAudio();
+    bool RefreshAudio(bool checkDeviceSwitch = false);
     bool RefreshNetwork();
     bool RefreshIme();
     bool RefreshBattery();
@@ -79,6 +79,7 @@ private:
     ComPtr<IMMDeviceEnumerator> deviceEnum_;
     ComPtr<IAudioEndpointVolume> endpointVol_;
     std::wstring audioDeviceId_;
+    HANDLE wlanClient_ = nullptr;
 
     HWND lastUserFgHwnd_ = nullptr;
     DWORD selfPid_ = 0;

@@ -9,6 +9,7 @@
 #include "core/TrayService.h"
 #include "core/WindowTracker.h"
 #include "render/D2DContext.h"
+#include "ui/ClipboardHistoryWindow.h"
 #include "ui/DockWindow.h"
 #include "ui/HotCornerManager.h"
 #include "ui/SettingsWindow.h"
@@ -51,6 +52,7 @@ private:
     void ApplyAllSettings(const ShellSettings& updated, bool rebuildTextures);
     void ExecuteHotCornerAction(HotCornerAction action);
     void ToggleDesktopWindows();
+    bool HasActiveAnimation() const;
 
     HINSTANCE hInst_ = nullptr;
     HWND controlHwnd_ = nullptr;
@@ -76,6 +78,7 @@ private:
     DockWindow dock_;
     HotCornerManager hotCorners_;
     TaskViewWindow taskView_;
+    ClipboardHistoryWindow clipboardHistory_;
     StartScreenWindow startScreen_;
     SettingsWindow settingsWindow_;
     StickyNoteEditorWindow noteEditor_;

@@ -204,14 +204,14 @@ void DockPreviewWindow::ShowForWindows(const std::vector<PreviewItem>& items, in
 
         // Upload icons to our HwndRenderTarget
         for (auto& c : cards_) {
-            if (c.item.icon.IsValid()) {
+            if (c.item.icon && c.item.icon->IsValid()) {
                 D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
                 );
                 rt_->CreateBitmap(
-                    D2D1::SizeU(c.item.icon.width, c.item.icon.height),
-                    c.item.icon.bgra.data(),
-                    c.item.icon.width * 4,
+                    D2D1::SizeU(c.item.icon->width, c.item.icon->height),
+                    c.item.icon->bgra.data(),
+                    c.item.icon->width * 4,
                     bp,
                     &c.iconBitmap
                 );
@@ -221,6 +221,7 @@ void DockPreviewWindow::ShowForWindows(const std::vector<PreviewItem>& items, in
 
     RebuildThumbnails();
     Render();
+    ValidateRect(hwnd_, nullptr);
 }
 
 void DockPreviewWindow::Hide() {
@@ -233,6 +234,9 @@ void DockPreviewWindow::Hide() {
         ShowWindow(hwnd_, SW_HIDE);
     }
     visible_ = false;
+    // Release render target swapchain while hidden to save VRAM
+    solidBrush_.Reset();
+    rt_.Reset();
 }
 
 bool DockPreviewWindow::IsCursorInsideOrBridge(const RECT& dockCardScreenRect) const {
