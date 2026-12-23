@@ -1,0 +1,5 @@
+#include "../src/render/ResourceIds.h"
+
+IDR_TEX_COTTON_PAPER  RCDATA "textures/cotton_paper_tile.png"
+IDR_TEX_STICKY_SQUARE RCDATA "textures/sticky_square_tex.png"
+IDR_TEX_STICKY_WIDE   RCDATA "textures/sticky_wide_tex.png"

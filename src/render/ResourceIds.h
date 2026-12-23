@@ -1,0 +1,5 @@
+#pragma once
+
+#define IDR_TEX_COTTON_PAPER  101
+#define IDR_TEX_STICKY_SQUARE 102
+#define IDR_TEX_STICKY_WIDE   103
